@@ -93,6 +93,12 @@ try
         await Run("import humanize; assert humanize.intcomma(12345) == '12,345'; print('temporary-pip-ok')");
         await Run("from pathlib import Path; assert not Path('input.csv').exists(); import importlib.util; assert importlib.util.find_spec('humanize') is None", task: new string('d', 32));
         Console.WriteLine("PASS: FilesAndTemporaryPackages (real CSV/image/audio snapshots, pip reused in same task, separate-task isolation)");
+        var failed = await engine.ExecuteAsync("verification", turn, "exec", "printf partial > partial.txt; printf 'script failed\\n' >&2; exit 23", [], null, 10, [],
+            ["partial.txt", "not-created.txt"], Snapshots, default);
+        Check(failed.Result["exit_code"]!.GetValue<int>() == 23 && failed.Result["stderr"]!.GetValue<string>() == "script failed\n" &&
+            !failed.Result["timed_out"]!.GetValue<bool>() && failed.Result["missing_output_files"]!.AsArray().Single()!.GetValue<string>() == "not-created.txt" &&
+            failed.Files.Count == 1 && File.ReadAllText(failed.Files[0].Path) == "partial", "Missing output masked the original script failure or discarded an existing output.");
+        Console.WriteLine("PASS: FailedScriptPreservesDiagnostics (exit code, stderr, partial attachment and missing output list)");
         async Task<RunResult> Shell(string command, IReadOnlyList<string>? outputs = null, string? cwd = null, string? env = null)
         {
             var result = await engine.ExecuteAsync("verification", turn, "exec", command, [], env, 120, [], outputs ?? [], Snapshots, default, cwd);

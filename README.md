@@ -26,6 +26,8 @@ docker pull ghcr.io/shirokaproject/playground-python:0.2.1
 
 `get_input_files` 得到的 `file_id` 可直接传给 `sandbox_exec.file_ids` 或 `python_run.file_ids`；`output_files` 指定相对任务根目录的文件，模型再调用 `send_file` 发送。音频可使用 `as_audio=true`。`working_directory` 不改变附件导入和输出路径的基准。
 
+请求的输出文件未生成时，结果会在 `missing_output_files` 中列出路径，仍保留脚本退出码、标准输出、错误信息及已生成的附件。
+
 同一轮回复共用任务、文件和临时 `.packages`；下一轮创建新任务。临时任务从创建起保留 24 小时，后台每 30 秒检查。空间不足时优先回收最久未用的已结束任务；永久内容不足以腾出空间时会拒绝执行。
 
 临时工具可放入 `$HOME/.local/bin`（已加入 PATH），npm 包可安装到任务目录，`python_install` 的包也可在 Shell 的 Python 中使用。系统目录只读，永久系统软件通过管理员维护镜像添加。

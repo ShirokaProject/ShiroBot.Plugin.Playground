@@ -194,14 +194,21 @@ internal sealed partial class SandboxEngine
                 content["files"] = JsonSerializer.SerializeToNode(Store.Files(work), new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower });
                 content["inputs"] = imported;
                 var exported = new List<OutputFile>();
+                var missing = new JsonArray();
                 foreach (var relative in outputs.Distinct(StringComparer.Ordinal))
                 {
-                    var source = WorkspaceStore.SafePath(work.Directory, relative, existing: true);
+                    var source = WorkspaceStore.SafePath(work.Directory, relative);
+                    if (!File.Exists(source))
+                    {
+                        missing.Add(relative);
+                        continue;
+                    }
                     var directory = snapshotDirectory();
                     var snapshot = Path.Combine(directory, Guid.NewGuid().ToString("N"));
                     await CopyBoundedAsync(source, snapshot, ct).ConfigureAwait(false);
                     exported.Add(new(Path.GetFileName(source), snapshot, GuessMime(source)));
                 }
+                if (missing.Count > 0) content["missing_output_files"] = missing;
                 return new(content, exported);
             }
             finally { Store.Touch(work); }
