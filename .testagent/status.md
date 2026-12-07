@@ -27,6 +27,17 @@ The first real bridge test exposed `/var` symlink handling in its own temporary-
 - `dotnet run --project Tests/Verification/Verification.csproj -c Release -p:ShiroBotDevelopmentHostEnabled=false -- --plugin-tools-offline` (AIChat): five groups passed, including added edit/stale-form assertions.
 - Published AIChat verification DLL with `--mcp-files-offline` and `--mcp-offline`: attachment, media, scope/size, naming, transports, permission and browser lease regression groups passed.
 - Published final Playground DLL exercised remotely through AIChat verification `--playground-live`: passed.
-- Full remote container acceptance is recorded by `deploy/verify_release_macos.py` in the deployment staging directory, with durable `acceptance.log` and `acceptance.json`.
+- Full remote container acceptance completed with exit code 0: `ContainerLimits`, `FilesAndTemporaryPackages`, `FailedScriptPreservesDiagnostics`, `ShellFilesWorkdirAndDependencies`, `ShellTimeoutAndEgress`, and `PermanentEnvironmentAndTimeout` all passed. Durable evidence is under `/opt/shirobot/.deploy/playground-services-final-20261207/acceptance.log` and `acceptance.json`.
+
+## Deployment
+
+`deploy/upgrade_services.py` installed both final DLLs and confirmed all 949 permanent files retained their hashes, existing storage/resource/image configuration was preserved, the manual registration page discovers all five services, and registrations remain empty.
+
+- Runtime: `ghcr.io/shirokaproject/playground-python@sha256:4737f5cfa10bb61b2b250e2346a75ab134e59543e8f897537ac7c9b4885e9cc3` (0.2.1, amd64/arm64 publication succeeded).
+- Playground DLL SHA-256: `5ae590e4521120727092c24a703fbc487c78d409593e9f5cee33f201be6ff3e4`.
+- AIChat DLL SHA-256: `5023dda2919c43b516c610d23536a29997c0ca982317dd6735d96b8082c7e4e8`.
+- Old Python MCP is disabled, its container is stopped and LaunchAgent is outside LaunchAgents.
+- Installed acceptance completed with exit code 0: `InstalledDashboardRun`, `InstalledDashboardShell`, `InstalledDashboardMaintenance`, `MigrationPreservesPermanent`, `InstalledPlugins`, and `PlaygroundLiveRoundTrip` all passed. Evidence is under `/opt/shirobot/.deploy/playground-services-final-20261207/installed-acceptance.log` and `installed-acceptance.json`.
+- Final cleanup removed two precisely identified tasks from the interrupted test, verified that all 949 permanent files still matched, and confirmed no Playground containers remain running. The only permanent environment is the original `main`.
 
 Actual platform message delivery is represented by send callbacks; no chat message was sent by these checks.

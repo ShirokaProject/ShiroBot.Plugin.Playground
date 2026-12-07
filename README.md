@@ -73,3 +73,5 @@ python3 Tests/Runtime/smoke.py ghcr.io/shirokaproject/playground-python:0.2.1
 ```
 
 真实容器验证需要 macOS、Docker 和现有 `main` 永久环境，会创建并清理自己的任务和测试 venv。它检查 cgroup 限制、只读永久区、Shell/Node/ffmpeg、工作目录、文件往返、临时 pip/npm、永久环境、网络隔离、超时和 reset。
+
+远端长时间验收可用 `deploy/verify_release_macos.py <镜像>` 和 `deploy/verify_installed_macos.py <镜像>` 保存日志及退出码，避免 SSH 会话超时中断测试。脚本与验证程序集目录放在同一部署暂存目录；安装后验收还需 AIChat 的验证程序，检查真实 Docker 输出经文件桥接成为文件 ID 并进入发送回调。验收不会向聊天发送消息。
