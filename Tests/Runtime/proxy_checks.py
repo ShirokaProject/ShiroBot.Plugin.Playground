@@ -37,17 +37,25 @@ class ProxyPolicy(unittest.TestCase):
             resolve.assert_called_once_with('public.example', 443)
             connection.connect.assert_called_once_with(('1.1.1.1', 443))
 
-    def test_public_dns_uses_tls_numeric_resolver_without_host_dns(self):
+    def test_fake_ip_uses_tls_numeric_resolver(self):
         response = Mock(status=200)
         response.read.return_value = b'{"Status":0,"Answer":[{"type":5,"data":"alias.example"},{"type":1,"data":"1.1.1.1"}]}'
         connection = Mock()
         connection.getresponse.return_value = response
-        with patch.object(proxy.http.client, 'HTTPSConnection', return_value=connection) as create, patch.object(socket, 'getaddrinfo') as system_dns:
+        with patch.object(proxy.http.client, 'HTTPSConnection', return_value=connection) as create, patch.object(socket, 'getaddrinfo', return_value=[
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('198.18.0.1', 443))
+        ]) as system_dns:
             self.assertEqual(proxy.resolve_addresses('public.example', 443), [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('1.1.1.1', 443))])
             create.assert_called_once_with('1.1.1.1', timeout=15)
             connection.request.assert_called_once_with('GET', '/dns-query?name=public.example&type=A', headers={'Accept': 'application/dns-json'})
             connection.close.assert_called_once()
-            system_dns.assert_not_called()
+            system_dns.assert_called_once_with('public.example', 443, type=socket.SOCK_STREAM)
+
+    def test_system_public_dns_needs_no_doh(self):
+        answer = [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('1.1.1.1', 443))]
+        with patch.object(socket, 'getaddrinfo', return_value=answer), patch.object(proxy.http.client, 'HTTPSConnection') as doh:
+            self.assertEqual(proxy.public_addresses('public.example', 443), answer)
+            doh.assert_not_called()
 
 
 if __name__ == '__main__':

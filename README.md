@@ -9,12 +9,12 @@ ShiroBot 的通用 Linux 沙盒插件，可执行 Bash、Python、Node.js、编�
 镜像由本仓库的 `Runtime/Dockerfile`、`Runtime/runner.py` 和 GitHub Actions 独立维护：
 
 ```sh
-docker pull ghcr.io/shirokaproject/playground-python:0.2.0
+docker pull ghcr.io/shirokaproject/playground-python:0.2.1
 ```
 
-支持 `linux/amd64` 和 `linux/arm64`。镜像预装 Bash、curl、git、jq、zip/unzip、ffmpeg、Node.js/npm、C/C++ 构建工具及 Python 3.12。为兼容已有部署，镜像名称保留 `playground-python`。`sandbox_image` 默认固定版本标签，也可填写 `ghcr.io/shirokaproject/playground-python@sha256:<摘要>`。插件仅在本机缺少镜像时拉取，不在宿主构建镜像。0.2.0 镜像必须声明 `io.shiroka.playground.protocol=2`，旧版镜像会在执行前被拒绝。
+支持 `linux/amd64` 和 `linux/arm64`。镜像预装 Bash、curl、git、jq、zip/unzip、ffmpeg、Node.js/npm、C/C++ 构建工具及 Python 3.12。为兼容已有部署，镜像名称保留 `playground-python`。`sandbox_image` 默认固定版本标签，也可填写 `ghcr.io/shirokaproject/playground-python@sha256:<摘要>`。插件仅在本机缺少镜像时拉取，不在宿主构建镜像。0.2.x 镜像必须声明 `io.shiroka.playground.protocol=2`，旧版镜像会在执行前被拒绝。
 
-推送 `main` 中的运行时改动会在两个架构分别验证后发布 `edge` 和完整提交 SHA 标签；推送 `runtime-v0.2.0` 这样的标签会发布 `0.2.0` 和 `latest`。发布使用仓库的 `GITHUB_TOKEN`，不需要另存 Docker 密码。Dependabot 每周检查 Python 基础镜像摘要和 Actions 更新。基础 Python 保持 3.12，避免现有永久 venv 因 Python 小版本变化失效；更换 Python 小版本时应先迁移永久环境。
+推送 `main` 中的运行时改动会在两个架构分别验证后发布 `edge` 和完整提交 SHA 标签；推送 `runtime-v0.2.1` 这样的标签会发布 `0.2.1` 和 `latest`。发布使用仓库的 `GITHUB_TOKEN`，不需要另存 Docker 密码。Dependabot 每周检查 Python 基础镜像摘要和 Actions 更新。基础 Python 保持 3.12，避免现有永久 venv 因 Python 小版本变化失效；更换 Python 小版本时应先迁移永久环境。
 
 正式镜像支持匿名拉取。Fork 后首次发布的 GHCR 包可能默认为私有；需要匿名拉取时，在对应镜像设置中将可见性设为 Public。私有镜像需先在运行 Docker 的同一账户下登录 GHCR。
 
@@ -32,7 +32,7 @@ docker pull ghcr.io/shirokaproject/playground-python:0.2.0
 
 ## 网络隔离
 
-任务位于独立的 Docker internal 网络，采用 `isolated` gateway mode，没有通往宿主或公网的直接路由。联网仅通过预配置 HTTP(S) 代理；代理只允许公网地址的 80/443 端口，阻断内网、回环、宿主名称、链路本地和云元数据地址。代理通过 TLS 验证的 Cloudflare `1.1.1.1` 查询公网 IPv4 地址，校验全部返回地址并连接固定数值 IP，避免宿主 DNS 覆盖及 DNS 重绑定绕过。更改代理环境变量不会解除任务网络限制。
+任务位于独立的 Docker internal 网络，采用 `isolated` gateway mode，没有通往宿主或公网的直接路由。联网仅通过预配置 HTTP(S) 代理；代理只允许公网地址的 80/443 端口，阻断内网、回环、宿主名称、链路本地和云元数据地址。代理校验全部 DNS 答案并连接固定数值 IP，避免 DNS 重绑定绕过。遇到开发机的 benchmark-range fake-IP 映射时，通过 TLS 验证的 Cloudflare `1.1.1.1` 查询真实公网 IPv4 地址；其他非公网地址仍直接拒绝。更改代理环境变量不会解除任务网络限制。
 
 curl、git、pip、npm 可通过代理使用公网 HTTP(S)。原始 TCP/UDP、SSH、局域网服务不可用。需要支持 isolated gateway mode 的 Docker Engine 28+；创建隔离网络失败时拒绝执行。Docker 共享内核，隔离仍依赖 Docker、宿主和内核的安全更新。
 
@@ -61,7 +61,7 @@ dotnet build ShiroBot.Plugin.Playground.csproj
 dotnet run --project Tests/Verification/Verification.csproj
 dotnet run --project Tests/Verification/Verification.csproj -- --live /path/to/storage /path/to/storage.sparsebundle
 python3 Tests/Runtime/proxy_checks.py
-python3 Tests/Runtime/smoke.py ghcr.io/shirokaproject/playground-python:0.2.0
+python3 Tests/Runtime/smoke.py ghcr.io/shirokaproject/playground-python:0.2.1
 ```
 
 真实容器验证需要 macOS、Docker 和现有 `main` 永久环境，会创建并清理自己的任务和测试 venv。它检查 cgroup 限制、只读永久区、Shell/Node/ffmpeg、工作目录、文件往返、临时 pip/npm、永久环境、网络隔离、超时和 reset。

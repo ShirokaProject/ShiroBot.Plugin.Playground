@@ -19,8 +19,12 @@ def resolve_addresses(host, port):
     try:
         addresses = [ipaddress.ip_address(host)]
     except ValueError:
-        # A numeric, TLS-verified resolver avoids host DNS overrides/fake-IP ranges.
-        # There is no fallback to the host resolver for untrusted destinations.
+        # Pin validated system DNS answers. Some development hosts replace all
+        # answers with benchmark-range fake IPs; only that case uses public DoH.
+        resolved = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        fake_ranges = [ipaddress.ip_network('198.18.0.0/15'), ipaddress.ip_network('2001:2::/48')]
+        if not any(any(ipaddress.ip_address(item[4][0]) in prefix for prefix in fake_ranges) for item in resolved):
+            return resolved
         name = host.encode('idna').decode('ascii')
         if len(name) > 253:
             raise ValueError('Invalid hostname')
