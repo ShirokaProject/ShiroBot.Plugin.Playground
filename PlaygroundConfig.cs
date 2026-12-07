@@ -8,7 +8,7 @@ public sealed class PlaygroundConfig
 {
     [ConfigField("启用 Shell 和 Python 沙盒工具。", Label = "启用", Group = "access", GroupLabel = "使用权限")]
     public bool Enabled { get; set; } = true;
-    [ConfigField("允许普通用户通过 AIChat 调用沙盒；永久环境维护仅在管理员 Dashboard 提供。", Label = "所有人可用", Group = "access", GroupLabel = "使用权限")]
+    [ConfigField("允许普通用户通过插件服务调用沙盒；永久环境维护仅在管理员 Dashboard 提供。", Label = "所有人可用", Group = "access", GroupLabel = "使用权限")]
     public bool AllowEveryone { get; set; } = true;
     [ConfigField("Docker 命令位置。macOS 默认使用 OrbStack 的 /usr/local/bin/docker。", Label = "Docker 路径", Group = "runtime", GroupLabel = "运行环境")]
     public string DockerPath { get; set; } = OperatingSystem.IsMacOS() ? "/usr/local/bin/docker" : "docker";

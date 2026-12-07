@@ -22,7 +22,9 @@ docker pull ghcr.io/shirokaproject/playground-python:0.2.1
 
 ## 使用
 
-在 AIChat 设置中启用「插件工具」，模型即可调用 `sandbox_exec`、`sandbox_status`、`sandbox_reset` 和兼容的 `python_run`、`python_install`、`python_status`、`python_reset`。`sandbox_exec.command` 接收 Bash 脚本，管道中的失败会反映到退出码。`working_directory` 是任务内已有目录，默认 `.`；每次调用启动独立进程，`cd`、`export` 和后台进程不跨调用保留。
+Playground 仅依赖 ShiroBot SDK，发布 `playground.exec`、`playground.run`、`playground.install`、`playground.status` 和 `playground.reset` 通用 JSON 服务。AIChat 管理页的「插件工具」需要手动接入所需接口，并开启插件工具总开关；发现新接口不会自动启用。工具名、说明、参数 Schema、提示词、每轮调用次数和权限均由 AIChat 的接入配置控制。可将上述接口分别命名为 `sandbox_exec`、`python_run`、`python_install`、`sandbox_status` 和 `sandbox_reset`。
+
+`sandbox_exec.command` 接收 Bash 脚本，管道中的失败会反映到退出码。`working_directory` 是任务内已有目录，默认 `.`；每次调用启动独立进程，`cd`、`export` 和后台进程不跨调用保留。
 
 `get_input_files` 得到的 `file_id` 可直接传给 `sandbox_exec.file_ids` 或 `python_run.file_ids`；`output_files` 指定相对任务根目录的文件，模型再调用 `send_file` 发送。音频可使用 `as_audio=true`。`working_directory` 不改变附件导入和输出路径的基准。
 
@@ -50,11 +52,15 @@ Dashboard 的 **Playground** 页面可执行 Shell、试运行 Python、创建�
 
 默认允许所有用户调用聊天工具，可在设置中关闭「所有人可用」以限制管理员。永久区维护由宿主 Dashboard 鉴权；主动插话不能调用沙盒。
 
+其他插件也可直接调用 `playground.*`，或从最终 DLL 导入 `PlaygroundServices` 契约。接口元数据声明 `protocol=context-v1`；请求为 `{ "arguments": { ... }, "context": { ... } }`。调用方负责提供可信会话信息、32 位任务 ID `task_id` 和附件 `files`；响应为 `{ "content": "...", "files": [...] }`，文件条目包含 `local_path`、`file_name` 和 `mime`。AIChat 自动把模型选择的 `file_ids` 转成可信文件快照，宿主路径不会交给模型。
+
 ## 从旧 Python MCP 迁移
 
 `deploy/deploy_macos.py` 适用于 `/opt/shirobot/python-sandbox` 的既有部署。它校验传入 DLL 的 SHA-256，备份 AIChat DLL、配置和任务状态，复用原磁盘、永久内容及任务元数据，启用 AIChat 插件工具，并停用旧 Python MCP 和 LaunchAgent。其他 MCP 配置保留。部署失败会恢复 AIChat 和旧服务。
 
 已安装的 Playground 可通过 `deploy/use_ghcr.py <镜像@sha256:摘要> <DLL的SHA256>` 切换到 GHCR。脚本需要与 `deploy_macos.py`、待部署 DLL 放在同一目录，会先拉取镜像、备份插件、保留存储配置，再验证原 `main` 环境及全部永久文件哈希。
+
+升级到通用服务接入方式可使用 `deploy/upgrade_services.py <Playground DLL的SHA256> <AIChat DLL的SHA256>`，脚本与两个 DLL、`deploy_macos.py` 放在同一目录。升级会备份两个插件及配置，校验永久文件、服务发现和手动接入页；不会自动登记模型工具。升级后在 AIChat 的「插件工具」页选择需要的接口。
 
 ## 验证
 

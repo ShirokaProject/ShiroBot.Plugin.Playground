@@ -9,6 +9,7 @@ var local = Path.Combine(temporary, "playground-verification-" + Guid.NewGuid().
 Directory.CreateDirectory(local);
 try
 {
+    await ServiceContractChecks.RunAsync();
     await ImagePreparationChecks.RunAsync(local);
     // Use an injected clock/free-space source to exercise eviction without filling any real disk.
     var settings = new PlaygroundConfig { ReserveMiB = 16 };

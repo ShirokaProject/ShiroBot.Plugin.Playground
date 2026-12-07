@@ -9,6 +9,7 @@
     <Features>$(Features);runtime-async=on</Features>
     <ShiroBotPluginPackagingEnabled Condition="'$(Configuration)' == 'Release'">true</ShiroBotPluginPackagingEnabled>
     <ShiroBotDevelopmentHostEnabled>false</ShiroBotDevelopmentHostEnabled>
+    <ShiroBotPluginContractsDefaultItems>false</ShiroBotPluginContractsDefaultItems>
     <ShiroBotPluginSharedAssemblies>ShiroBot.Model.QQ;ShiroBot.Model.Discord;ShiroBot.Model.Telegram</ShiroBotPluginSharedAssemblies>
   </PropertyGroup>
 
