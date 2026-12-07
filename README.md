@@ -16,7 +16,7 @@ docker pull ghcr.io/shirokaproject/playground-python:0.1.0
 
 推送 `main` 中的运行时改动会在两个架构分别验证后发布 `edge` 和完整提交 SHA 标签；推送 `runtime-v0.1.0` 这样的标签会发布 `0.1.0` 和 `latest`。发布使用仓库的 `GITHUB_TOKEN`，不需要另存 Docker 密码。Dependabot 每周检查 Python 基础镜像摘要和 Actions 更新。基础 Python 保持 3.12，避免现有永久 venv 因 Python 小版本变化失效；更换 Python 小版本时应先迁移永久环境。
 
-首次发布的 GHCR 包可能默认为私有；需要匿名拉取时，在 [镜像设置](https://github.com/orgs/ShirokaProject/packages/container/playground-python/settings) 将可见性设为 Public。私有镜像需先在运行 Docker 的同一账户下登录 GHCR。
+正式镜像支持匿名拉取。Fork 后首次发布的 GHCR 包可能默认为私有；需要匿名拉取时，在对应镜像设置中将可见性设为 Public。私有镜像需先在运行 Docker 的同一账户下登录 GHCR。
 
 本地修改镜像可使用 `docker build -t playground-dev Runtime`，然后把 `sandbox_image` 设置为 `playground-dev` 并重载插件。
 
@@ -41,6 +41,8 @@ Dashboard 的 **Playground** 页面可创建永久 venv、安装永久 pip 包�
 ## 从旧 Python MCP 迁移
 
 `deploy/deploy_macos.py` 适用于 `/opt/shirobot/python-sandbox` 的既有部署。它校验传入 DLL 的 SHA-256，备份 AIChat DLL、配置和任务状态，复用原磁盘、永久内容及任务元数据，启用 AIChat 插件工具，并停用旧 Python MCP 和 LaunchAgent。其他 MCP 配置保留。部署失败会恢复 AIChat 和旧服务。
+
+已安装的 Playground 可通过 `deploy/use_ghcr.py <镜像@sha256:摘要> <DLL的SHA256>` 切换到 GHCR。脚本需要与 `deploy_macos.py`、待部署 DLL 放在同一目录，会先拉取镜像、备份插件、保留存储配置，再验证原 `main` 环境及全部永久文件哈希。
 
 ## 验证
 
