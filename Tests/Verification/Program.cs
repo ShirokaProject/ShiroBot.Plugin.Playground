@@ -93,10 +93,54 @@ try
         await Run("import humanize; assert humanize.intcomma(12345) == '12,345'; print('temporary-pip-ok')");
         await Run("from pathlib import Path; assert not Path('input.csv').exists(); import importlib.util; assert importlib.util.find_spec('humanize') is None", task: new string('d', 32));
         Console.WriteLine("PASS: FilesAndTemporaryPackages (real CSV/image/audio snapshots, pip reused in same task, separate-task isolation)");
+        async Task<RunResult> Shell(string command, IReadOnlyList<string>? outputs = null, string? cwd = null, string? env = null)
+        {
+            var result = await engine.ExecuteAsync("verification", turn, "exec", command, [], env, 120, [], outputs ?? [], Snapshots, default, cwd);
+            Check(result.Result["exit_code"]!.GetValue<int>() == 0, result.Result.ToJsonString());
+            return result;
+        }
+        var shellFiles = await Shell("""
+            set -eu
+            mkdir -p nested
+            node -e 'console.log(6*7)' | jq -R '{answer:tonumber}' > nested/answer.json
+            ffmpeg -hide_banner -loglevel error -f lavfi -i sine=frequency=440:duration=0.1 nested/tone.mp3
+            zip -q nested/results.zip output.csv nested/answer.json
+            curl -fsS --max-time 30 https://pypi.org/simple/six/ > nested/public.html
+            npm install --no-audit --no-fund --ignore-scripts is-number@7.0.0
+            """, ["nested/answer.json", "nested/tone.mp3", "nested/results.zip"]);
+        Check(shellFiles.Files.Count == 3 && JsonNode.Parse(File.ReadAllText(shellFiles.Files[0].Path))!["answer"]!.GetValue<int>() == 42 &&
+            shellFiles.Files[1].Mime == "audio/mpeg" && File.ReadAllBytes(shellFiles.Files[2].Path).AsSpan(0, 2).SequenceEqual("PK"u8), "Shell output snapshots failed.");
+        var nested = await Shell("node -e \"if (!require('is-number')(42)) process.exit(1)\"; python -c \"import humanize; print(humanize.intcomma(12345))\"", cwd: "nested");
+        Check(nested.Result["working_directory"]!.GetValue<string>() == "nested" && nested.Result["stdout"]!.GetValue<string>() == "12,345\n", "Shell/Python dependencies or workdir not shared.");
+        foreach (var invalid in new[] { "../", "/tmp", "missing-directory" })
+        {
+            try { await Shell("true", cwd: invalid); throw new Exception("Invalid workdir accepted: " + invalid); }
+            catch (ArgumentException) { }
+        }
+        var pipe = await engine.ExecuteAsync("verification", turn, "exec", "false | cat", [], null, 10, [], [], Snapshots, default);
+        Check(pipe.Result["exit_code"]!.GetValue<int>() != 0, "Pipeline failure was hidden.");
+        Console.WriteLine("PASS: ShellFilesWorkdirAndDependencies (Node/jq/ffmpeg/zip, root-relative snapshots, shared Python/npm packages, validated cwd and pipefail)");
+        await Run("""
+            import socket, urllib.request, urllib.error
+            for url in ['http://127.0.0.1/', 'http://10.0.0.1/', 'http://169.254.169.254/', 'http://host.docker.internal/', 'https://192.168.1.1/']:
+                try: urllib.request.urlopen(url,timeout=3)
+                except urllib.error.HTTPError as e: assert e.code == 403, (url,str(e))
+                except urllib.error.URLError as e: assert '403' in str(e), (url,str(e))
+                else: raise AssertionError('private destination allowed: '+url)
+            for host in ['1.1.1.1','10.0.0.1','host.docker.internal']:
+                try: socket.create_connection((host,443),timeout=2)
+                except OSError: pass
+                else: raise AssertionError('direct connection allowed: '+host)
+            """);
+        var shellTimeout = await engine.ExecuteAsync("verification", turn, "exec", "sleep 300 & wait", [], null, 1, [], [], Snapshots, default);
+        Check(shellTimeout.Result["timed_out"]!.GetValue<bool>() && shellTimeout.Result["exit_code"]!.GetValue<int>() != 0, "Shell children did not time out.");
+        Console.WriteLine("PASS: ShellTimeoutAndEgress (public HTTPS works, host/private/metadata blocked through proxy, direct bypass blocked, shell process-tree timeout)");
         await engine.MaintainEnvironmentAsync(environment, ["six==1.17.0"], true, default);
         await engine.MaintainEnvironmentAsync(environment, ["packaging==25.0"], false, default);
         await Run("import six, packaging; assert six.__version__ == '1.17.0'; assert packaging.__version__ == '25.0'; print('permanent-pip-ok')", env: environment);
         await Run("import sys; assert sys.prefix == '/permanent/envs/main'", env: "main");
+        var selected = await Shell("python -c 'import sys; print(sys.prefix)'", env: "main");
+        Check(selected.Result["stdout"]!.GetValue<string>() == "/permanent/envs/main\n", "Shell ignored selected permanent Python environment.");
         var timeout = await engine.ExecuteAsync("verification", turn, "run", "import subprocess,time; subprocess.Popen(['python','-c','import time;time.sleep(300)']); time.sleep(300)", [], null, 1, [], [], Snapshots, default);
         Check(timeout.Result["timed_out"]!.GetValue<bool>(), "Long-running subprocesses did not time out.");
         await engine.ResetAsync("verification", turn, default);

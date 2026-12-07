@@ -12,7 +12,7 @@ internal sealed record OutputFile(string Name, string Path, string Mime);
 internal sealed record RunResult(JsonObject Result, IReadOnlyList<OutputFile> Files);
 
 /// <summary>Runs one short-lived bounded container at a time; only its own task is mounted writable.</summary>
-internal sealed class SandboxEngine
+internal sealed partial class SandboxEngine
 {
     private readonly Func<PlaygroundConfig> _config;
     private readonly IProcessRunner _process;
@@ -79,10 +79,13 @@ internal sealed class SandboxEngine
             await DockerAsync(["pull", image], 300, ct).ConfigureAwait(false);
             inspected = await DockerAsync(inspect, 15, ct).ConfigureAwait(false);
         }
-        if (inspected.Output.Trim() != "1") throw new IOException("镜像不支持 Playground 运行协议 1，请使用 Playground 发布的专用镜像。");
+        if (inspected.Output.Trim() != "2") throw new IOException("镜像不支持 Playground 运行协议 2，请使用 Playground 0.2.0 或更新的专用镜像。");
         var stale = await DockerAsync(["ps", "-aq", "--filter", "label=uk.greepar.playground.owner=" + _owner], 15, ct).ConfigureAwait(false);
         foreach (var id in stale.Output.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
             if (Regex.IsMatch(id, "^[a-f0-9]{12,64}$")) await DockerAsync(["rm", "-f", id], 20, ct).ConfigureAwait(false);
+        var networks = await DockerAsync(["network", "ls", "-q", "--filter", "label=uk.greepar.playground.owner=" + _owner], 15, ct).ConfigureAwait(false);
+        foreach (var id in networks.Output.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+            if (Regex.IsMatch(id, "^[a-f0-9]{12,64}$")) await DockerAsync(["network", "rm", id], 20, ct).ConfigureAwait(false);
         _imageReady = true;
     }
 
@@ -129,9 +132,11 @@ internal sealed class SandboxEngine
     }
 
     internal async Task<RunResult> ExecuteAsync(string owner, string turn, string action, string? code, IReadOnlyList<string> packages,
-        string? environment, int timeoutSeconds, IReadOnlyList<InputFile> inputs, IReadOnlyList<string> outputs, Func<string> snapshotDirectory, CancellationToken ct)
+        string? environment, int timeoutSeconds, IReadOnlyList<InputFile> inputs, IReadOnlyList<string> outputs, Func<string> snapshotDirectory, CancellationToken ct,
+        string? workingDirectory = null)
     {
-        if (action == "run" && (string.IsNullOrWhiteSpace(code) || code.Length > 200000)) throw new ArgumentException("脚本应包含 1–200000 个字符。");
+        if (action is not ("run" or "exec" or "install")) throw new ArgumentException("未知的执行类型。");
+        if (action is "run" or "exec" && (string.IsNullOrWhiteSpace(code) || code.Length > 200000)) throw new ArgumentException("脚本应包含 1–200000 个字符。");
         if (action == "install") Packages(packages);
         if (inputs.Count > 16 || outputs.Count > 16) throw new ArgumentException("一次最多传递 16 个文件。");
         await _slot.WaitAsync(ct).ConfigureAwait(false);
@@ -166,11 +171,24 @@ internal sealed class SandboxEngine
                     imported.Add(new JsonObject { ["name"] = input.Name, ["path"] = filename });
                 }
                 var request = new JsonObject { ["action"] = action, ["python"] = Python(environment), ["timeout"] = Math.Clamp(timeoutSeconds, 1, _config().TimeoutSeconds) };
-                if (action == "run") request["code"] = code;
+                if (action is "run" or "exec") request["code"] = code;
                 else request["packages"] = new JsonArray(packages.Select(package => (JsonNode?)JsonValue.Create(package)).ToArray());
+                if (action == "exec")
+                {
+                    var relative = string.IsNullOrWhiteSpace(workingDirectory) ? "." : workingDirectory;
+                    var directory = relative == "." ? work.Directory : WorkspaceStore.SafePath(work.Directory, relative);
+                    if (!Directory.Exists(directory)) throw new ArgumentException("工作目录不存在，请先在任务中创建。");
+                    request["working_directory"] = relative;
+                }
                 var name = "shirobot-playground-" + Guid.NewGuid().ToString("N");
                 ProcessResult result;
-                try { result = await DockerAsync(await ContainerArgumentsAsync(name, work, ct).ConfigureAwait(false), request["timeout"]!.GetValue<int>() + 30, ct, request.ToJsonString()).ConfigureAwait(false); }
+                await using var network = await OpenEgressAsync(name, ct).ConfigureAwait(false);
+                try
+                {
+                    var arguments = (await ContainerArgumentsAsync(name, work, ct).ConfigureAwait(false)).ToList();
+                    arguments.InsertRange(arguments.Count - 1, EgressArguments(network.Network));
+                    result = await DockerAsync(arguments, request["timeout"]!.GetValue<int>() + 30, ct, request.ToJsonString()).ConfigureAwait(false);
+                }
                 finally { await DockerAsync(["rm", "-f", name], 20, CancellationToken.None, check: false).ConfigureAwait(false); }
                 var content = JsonNode.Parse(result.Output) as JsonObject ?? throw new IOException("沙盒返回了无效的执行结果。");
                 content["files"] = JsonSerializer.SerializeToNode(Store.Files(work), new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower });
@@ -226,7 +244,8 @@ internal sealed class SandboxEngine
             return new JsonObject { ["cpu_cores"] = _config().CpuCores, ["memory_mib"] = _config().MemoryMiB, ["storage_gib"] = _config().StorageGiB,
                 ["used_bytes"] = Store.UsedBytes(), ["available_bytes"] = Store.AvailableBytes(), ["retention_hours"] = _config().RetentionHours,
                 ["temporary_tasks"] = Store.Records().Count, ["environments"] = new JsonArray(Store.Environments().Select(name => (JsonNode?)JsonValue.Create(name)).ToArray()),
-                ["allow_everyone"] = _config().AllowEveryone, ["sandbox_image"] = _config().SandboxImage, ["image_ready"] = _imageReady };
+                ["allow_everyone"] = _config().AllowEveryone, ["sandbox_image"] = _config().SandboxImage, ["image_ready"] = _imageReady,
+                ["execution"] = "bash/python", ["network"] = "public HTTP(S) proxy only; private and host destinations blocked" };
         }
         finally { _slot.Release(); }
     }
@@ -260,6 +279,7 @@ internal sealed class SandboxEngine
             if (create && Directory.Exists(path)) throw new ArgumentException("环境已存在，创建不会覆盖现有环境。");
             if (!create && !Directory.Exists(path)) throw new ArgumentException("环境不存在，请先创建。");
             var remote = "/permanent/envs/" + environment;
+            await using var network = await OpenEgressAsync("shirobot-playground-admin-" + Guid.NewGuid().ToString("N"), ct).ConfigureAwait(false);
             async Task<string> Run(string python, IReadOnlyList<string> command)
             {
                 var admin = new Workspace("admin", Store.Temporary);
@@ -269,6 +289,7 @@ internal sealed class SandboxEngine
                 var mountIndex = args.FindIndex(arg => arg.EndsWith(",target=/permanent,readonly", StringComparison.Ordinal));
                 args[mountIndex] = args[mountIndex].Replace(",readonly", "", StringComparison.Ordinal);
                 args.InsertRange(args.Count - 1, ["--entrypoint", python, "--env", "HOME=/workspace", "--env", "TMPDIR=/tmp"]);
+                args.InsertRange(args.Count - 1, EgressArguments(network.Network));
                 args.AddRange(command);
                 try { var result = await DockerAsync(args, 300, ct).ConfigureAwait(false); return result.Output + result.Error; }
                 finally { await DockerAsync(["rm", "-f", name], 20, CancellationToken.None, check: false).ConfigureAwait(false); }

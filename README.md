@@ -1,20 +1,20 @@
 # Playground
 
-ShiroBot 的 Python 沙盒插件，通过 AIChat 插件契约接收附件并返回文件、图片或音频。
+ShiroBot 的通用 Linux 沙盒插件，可执行 Bash、Python、Node.js、编译代码和处理媒体，通过 AIChat 接收附件并返回文件、图片或音频。
 
-默认预算为 2 核 CPU、1536 MiB 内存和 20 GiB 存储，同时只运行一个容器。容器根目录只读，无 Docker socket，每次仅挂载当前任务和只读永久区。macOS 使用独立 APFS sparsebundle 限制磁盘容量。
+默认任务预算为 2 核 CPU、1536 MiB 内存和 20 GiB 存储，同时只运行一个任务容器。容器以普通用户执行，根目录只读，无 Docker socket，每次仅挂载当前任务和只读永久区。执行期间有一个无挂载的联网代理，上限 0.1 核 CPU / 64 MiB 内存；调用结束后与任务容器一起移除。macOS 使用独立 APFS sparsebundle 限制磁盘容量。
 
 ## 专用容器镜像
 
 镜像由本仓库的 `Runtime/Dockerfile`、`Runtime/runner.py` 和 GitHub Actions 独立维护：
 
 ```sh
-docker pull ghcr.io/shirokaproject/playground-python:0.1.0
+docker pull ghcr.io/shirokaproject/playground-python:0.2.0
 ```
 
-支持 `linux/amd64` 和 `linux/arm64`。`sandbox_image` 默认固定版本标签，也可填写 `ghcr.io/shirokaproject/playground-python@sha256:<摘要>` 固定镜像内容。插件仅在本机缺少镜像时拉取；已有缓存时可离线执行，不在宿主构建镜像。镜像必须声明 `io.shiroka.playground.protocol=1`。
+支持 `linux/amd64` 和 `linux/arm64`。镜像预装 Bash、curl、git、jq、zip/unzip、ffmpeg、Node.js/npm、C/C++ 构建工具及 Python 3.12。为兼容已有部署，镜像名称保留 `playground-python`。`sandbox_image` 默认固定版本标签，也可填写 `ghcr.io/shirokaproject/playground-python@sha256:<摘要>`。插件仅在本机缺少镜像时拉取，不在宿主构建镜像。0.2.0 镜像必须声明 `io.shiroka.playground.protocol=2`，旧版镜像会在执行前被拒绝。
 
-推送 `main` 中的运行时改动会在两个架构分别验证后发布 `edge` 和完整提交 SHA 标签；推送 `runtime-v0.1.0` 这样的标签会发布 `0.1.0` 和 `latest`。发布使用仓库的 `GITHUB_TOKEN`，不需要另存 Docker 密码。Dependabot 每周检查 Python 基础镜像摘要和 Actions 更新。基础 Python 保持 3.12，避免现有永久 venv 因 Python 小版本变化失效；更换 Python 小版本时应先迁移永久环境。
+推送 `main` 中的运行时改动会在两个架构分别验证后发布 `edge` 和完整提交 SHA 标签；推送 `runtime-v0.2.0` 这样的标签会发布 `0.2.0` 和 `latest`。发布使用仓库的 `GITHUB_TOKEN`，不需要另存 Docker 密码。Dependabot 每周检查 Python 基础镜像摘要和 Actions 更新。基础 Python 保持 3.12，避免现有永久 venv 因 Python 小版本变化失效；更换 Python 小版本时应先迁移永久环境。
 
 正式镜像支持匿名拉取。Fork 后首次发布的 GHCR 包可能默认为私有；需要匿名拉取时，在对应镜像设置中将可见性设为 Public。私有镜像需先在运行 Docker 的同一账户下登录 GHCR。
 
@@ -22,13 +22,23 @@ docker pull ghcr.io/shirokaproject/playground-python:0.1.0
 
 ## 使用
 
-在 AIChat 设置中启用「插件工具」，模型即可调用 `python_run`、`python_install`、`python_status` 和 `python_reset`。`get_input_files` 得到的 `file_id` 可直接传给 `python_run.file_ids`；`output_files` 指定返回文件，模型再调用 `send_file` 发送。音频可使用 `as_audio=true`。
+在 AIChat 设置中启用「插件工具」，模型即可调用 `sandbox_exec`、`sandbox_status`、`sandbox_reset` 和兼容的 `python_run`、`python_install`、`python_status`、`python_reset`。`sandbox_exec.command` 接收 Bash 脚本，管道中的失败会反映到退出码。`working_directory` 是任务内已有目录，默认 `.`；每次调用启动独立进程，`cd`、`export` 和后台进程不跨调用保留。
+
+`get_input_files` 得到的 `file_id` 可直接传给 `sandbox_exec.file_ids` 或 `python_run.file_ids`；`output_files` 指定相对任务根目录的文件，模型再调用 `send_file` 发送。音频可使用 `as_audio=true`。`working_directory` 不改变附件导入和输出路径的基准。
 
 同一轮回复共用任务、文件和临时 `.packages`；下一轮创建新任务。临时任务从创建起保留 24 小时，后台每 30 秒检查。空间不足时优先回收最久未用的已结束任务；永久内容不足以腾出空间时会拒绝执行。
 
+临时工具可放入 `$HOME/.local/bin`（已加入 PATH），npm 包可安装到任务目录，`python_install` 的包也可在 Shell 的 Python 中使用。系统目录只读，永久系统软件通过管理员维护镜像添加。
+
+## 网络隔离
+
+任务位于独立的 Docker internal 网络，采用 `isolated` gateway mode，没有通往宿主或公网的直接路由。联网仅通过预配置 HTTP(S) 代理；代理只允许公网地址的 80/443 端口，阻断内网、回环、宿主名称、链路本地和云元数据地址。代理通过 TLS 验证的 Cloudflare `1.1.1.1` 查询公网 IPv4 地址，校验全部返回地址并连接固定数值 IP，避免宿主 DNS 覆盖及 DNS 重绑定绕过。更改代理环境变量不会解除任务网络限制。
+
+curl、git、pip、npm 可通过代理使用公网 HTTP(S)。原始 TCP/UDP、SSH、局域网服务不可用。需要支持 isolated gateway mode 的 Docker Engine 28+；创建隔离网络失败时拒绝执行。Docker 共享内核，隔离仍依赖 Docker、宿主和内核的安全更新。
+
 ## 永久环境和文件
 
-Dashboard 的 **Playground** 页面可创建永久 venv、安装永久 pip 包、上传永久文件和试运行 Python。聊天中的 `python_install` 只修改当前任务的临时包。
+Dashboard 的 **Playground** 页面可执行 Shell、试运行 Python、创建永久 venv、安装永久 pip 包及上传永久文件。聊天中的 `python_install` 只修改当前任务的临时包。
 
 - 永久 venv：`<storage_path>/permanent/envs/<名称>`，用 `environment` 选择，例如 `main`。
 - 永久文件：`<storage_path>/permanent/files`，脚本中通过 `/permanent/files` 读取。
@@ -50,7 +60,8 @@ Dashboard 的 **Playground** 页面可创建永久 venv、安装永久 pip 包�
 dotnet build ShiroBot.Plugin.Playground.csproj
 dotnet run --project Tests/Verification/Verification.csproj
 dotnet run --project Tests/Verification/Verification.csproj -- --live /path/to/storage /path/to/storage.sparsebundle
-python3 Tests/Runtime/smoke.py ghcr.io/shirokaproject/playground-python:0.1.0
+python3 Tests/Runtime/proxy_checks.py
+python3 Tests/Runtime/smoke.py ghcr.io/shirokaproject/playground-python:0.2.0
 ```
 
-真实容器验证需要 macOS、Docker 和现有 `main` 永久环境，会创建并清理自己的任务和测试 venv。它检查 cgroup 限制、只读永久区、文件往返、临时 pip、永久环境维护、任务隔离、超时和 reset。
+真实容器验证需要 macOS、Docker 和现有 `main` 永久环境，会创建并清理自己的任务和测试 venv。它检查 cgroup 限制、只读永久区、Shell/Node/ffmpeg、工作目录、文件往返、临时 pip/npm、永久环境、网络隔离、超时和 reset。

@@ -10,8 +10,8 @@ using ShiroBot.SDK.Plugin;
 
 namespace ShiroBot.Plugin.Playground;
 
-[BotPlugin("ShiroBot.Plugin.Playground", Name = "Playground", Version = "0.1.0", Author = "greepar",
-    Description = "Python 沙盒：聊天附件处理、永久环境与临时任务自动回收。")]
+[BotPlugin("ShiroBot.Plugin.Playground", Name = "Playground", Version = "0.2.0", Author = "greepar",
+    Description = "Linux 沙盒：Shell、Python、文件和媒体处理，支持永久环境与临时任务回收。")]
 public sealed partial class Plugin : PluginBase<PlaygroundConfig>, IPluginActionProvider
 {
     private SandboxEngine _engine = null!;
@@ -67,6 +67,13 @@ public sealed partial class Plugin : PluginBase<PlaygroundConfig>, IPluginAction
         run["code"] = new JsonObject { ["type"] = "string", ["description"] = "Python code. Current directory is the task workspace. Permanent inputs are under /permanent/files." };
         run["file_ids"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "Current-turn file_ids from get_input_files/http_fetch. Automatically copied into the task using their filenames." };
         run["output_files"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "Task-relative files to return as file_ids for send_file. Include images/audio/files you want to deliver." };
+        var shell = (JsonObject)run.DeepClone();
+        shell.Remove("code");
+        shell["command"] = new JsonObject { ["type"] = "string", ["description"] = "Bash script or command. Tools include curl, git, jq, zip/unzip, ffmpeg, Node.js/npm, C/C++ and Python. Root filesystem and permanent files are read-only; install temporary tools under $HOME (/workspace)." };
+        shell["working_directory"] = new JsonObject { ["type"] = "string", ["description"] = "Existing task-relative directory, default '.'. Create it in an earlier command if needed. Inputs and output_files are always relative to the task root." };
+        Add("sandbox_exec", "Execute Bash in an isolated Linux task. Files, npm packages and user-installed tools persist in this reply; each call starts a fresh process. HTTP(S) internet uses the provided proxy; host/private networks and direct internet sockets are blocked. Imports file_ids and returns output_files for send_file.", shell, ["command"], 100);
+        Add("sandbox_status", "Show sandbox resources, storage, network policy and permanent environments.", [], [], 5);
+        Add("sandbox_reset", "Reset this reply's temporary files and dependencies. Permanent environments and files are preserved.", [], [], 5);
         Add("python_run", "Run Python in an isolated Docker task. Automatically imports selected chat files and returns requested outputs as file_ids. Files and temporary packages persist across calls in the same reply.", run, ["code"], 100);
         var install = (JsonObject)common.DeepClone();
         install["packages"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "pip requirement names, e.g. numpy or pandas==2.3.0. Installs only into this task's temporary .packages directory." };
@@ -78,7 +85,7 @@ public sealed partial class Plugin : PluginBase<PlaygroundConfig>, IPluginAction
         {
             Context.Lifetime.Track(ChatTools.Tools.Provide(Context, name, (call, ct) => CallAsync(name, call, ct), new ChatToolInfo(description,
                 new JsonObject { ["type"] = "object", ["additionalProperties"] = false, ["properties"] = properties, ["required"] = new JsonArray(required.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray()) },
-                name == "python_run" ? "需要计算、处理文件、绘图或生成音频时用 python_run。先 get_input_files 取得附件 file_id，然后直接传 file_ids，无需上传工具。使用原文件名读取；output_files 指定要返回的相对文件路径，返回的 file_id 用 send_file 发出，音频可 as_audio=true。依赖缺失先 python_install，再 python_run。单轮内文件与临时 pip 包会保留，下一轮是新任务；管理员永久环境可通过 environment 使用。不要把文件 Base64 塞进代码。" : null, limit)));
+                name == "sandbox_exec" ? "Playground 提供通用 Linux 沙盒。系统命令、Node.js、ffmpeg、git、curl、编译等用 sandbox_exec；Python 可用 python_run，临时 pip 用 python_install。同一轮的这些工具共用文件与临时依赖，下一轮是新任务。每次执行独立 Bash，cd/export/后台进程不会保留到下一次；工作目录通过 working_directory 指定。临时工具放 $HOME/.local/bin（已加入 PATH），npm 包可装到任务目录。公网 HTTP(S) 通过已配置代理；原始 TCP/UDP、内网、宿主访问不可用。先 get_input_files 获取 file_id，再传 file_ids，按原文件名读取；output_files 指定相对任务根目录的输出，返回的 file_id 用 send_file 发出，音频可 as_audio=true。永久区只读，管理员永久 Python 环境通过 environment 选择。不要把文件 Base64 塞进代码。" : null, limit)));
         }
     }
 
@@ -88,17 +95,19 @@ public sealed partial class Plugin : PluginBase<PlaygroundConfig>, IPluginAction
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, Context.Lifetime.Stopping);
         try
         {
-            if (name == "python_status") return new((await _engine.StatusAsync(stop.Token).ConfigureAwait(false)).ToJsonString());
+            if (name is "python_status" or "sandbox_status") return new((await _engine.StatusAsync(stop.Token).ConfigureAwait(false)).ToJsonString());
             var chat = call.Context;
             if (chat.TurnId is not { Length: 32 } turn) return new("请更新 AIChat，以提供本轮任务标识和附件接口。");
             var owner = JsonSerializer.Serialize(new { chat.Platform, chat.InstanceId, chat.ChannelType, chat.ChannelId, chat.SenderId });
-            if (name == "python_reset") { await _engine.ResetAsync(owner, turn, stop.Token).ConfigureAwait(false); return new("本轮临时任务已重置；永久环境和永久文件已保留。"); }
+            if (name is "python_reset" or "sandbox_reset") { await _engine.ResetAsync(owner, turn, stop.Token).ConfigureAwait(false); return new("本轮临时任务已重置；永久环境和永久文件已保留。"); }
             var args = call.Arguments;
             var environment = args["environment"]?.GetValue<string>();
             var timeout = args["timeout_seconds"]?.GetValue<int>() ?? Settings.TimeoutSeconds;
             var inputs = (chat.Files ?? []).Select(file => new InputFile(file.FileName, file.LocalPath, file.Bytes)).ToArray();
-            var result = await _engine.ExecuteAsync(owner, turn, name == "python_install" ? "install" : "run", args["code"]?.GetValue<string>(),
-                Strings(args, "packages"), environment, timeout, inputs, Strings(args, "output_files"), () => Context.CreateTempDirectory(TimeSpan.FromHours(1)).Path, stop.Token).ConfigureAwait(false);
+            var action = name == "sandbox_exec" ? "exec" : name == "python_install" ? "install" : "run";
+            var result = await _engine.ExecuteAsync(owner, turn, action, args[action == "exec" ? "command" : "code"]?.GetValue<string>(),
+                Strings(args, "packages"), environment, timeout, inputs, Strings(args, "output_files"), () => Context.CreateTempDirectory(TimeSpan.FromHours(1)).Path, stop.Token,
+                args["working_directory"]?.GetValue<string>()).ConfigureAwait(false);
             _lastError = null;
             return new(result.Result.ToJsonString(), Files: result.Files.Select(file => new ChatToolAttachment(file.Path, file.Name, file.Mime)).ToArray());
         }

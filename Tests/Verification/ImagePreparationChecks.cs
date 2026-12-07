@@ -9,14 +9,15 @@ internal static class ImagePreparationChecks
         await VerifyAsync("missing", present: false, compatible: true, pullFails: false);
         await VerifyAsync("wrong-protocol", present: true, compatible: false, pullFails: false);
         await VerifyAsync("pull-fails", present: false, compatible: true, pullFails: true);
+        await VerifyAsync("network-fails", present: true, compatible: true, pullFails: false, networkFails: true);
         Console.WriteLine("PASS: ImagePreparation (cached image works offline, missing image pulled once, incompatible image/pull failure rejected before execution)");
 
-        async Task VerifyAsync(string name, bool present, bool compatible, bool pullFails)
+        async Task VerifyAsync(string name, bool present, bool compatible, bool pullFails, bool networkFails = false)
         {
             var data = Path.Combine(root, "image-" + name);
             var config = new PlaygroundConfig { StoragePath = Path.Combine(data, "storage"), DiskImagePath = Path.Combine(data, "disk.sparsebundle") };
             Directory.CreateDirectory(config.DiskImagePath);
-            var process = new ImageProcess(config.StoragePath, present, compatible, pullFails);
+            var process = new ImageProcess(config.StoragePath, present, compatible, pullFails, networkFails);
             var engine = new SandboxEngine(data, () => config, process);
             var succeeded = false;
             try
@@ -25,27 +26,48 @@ internal static class ImagePreparationChecks
                     await engine.ExecuteAsync("image-check", new string('e', 32), "run", "print(42)", [], null, 10, [], [], () => data, default);
                 succeeded = true;
             }
-            catch (IOException) when (!compatible || pullFails) { }
-            if (succeeded != (compatible && !pullFails) || process.Pulls != (present ? 0 : 1) || process.Runs != (succeeded ? 2 : 0) || process.Builds != 0)
+            catch (IOException) when (!compatible || pullFails || networkFails) { }
+            if (succeeded != (compatible && !pullFails && !networkFails) || process.Pulls != (present ? 0 : 1) || process.Runs != (succeeded ? 2 : 0) || process.Builds != 0)
                 throw new Exception("Incorrect image preparation behavior: " + name);
+            if (succeeded && (process.Proxies != 2 || process.RemovedProxies != 2 || process.RemovedNetworks != 2))
+                throw new Exception("Proxy or network leaked after execution: " + name);
         }
     }
 
-    private sealed class ImageProcess(string storage, bool present, bool compatible, bool pullFails) : IProcessRunner
+    private sealed class ImageProcess(string storage, bool present, bool compatible, bool pullFails, bool networkFails) : IProcessRunner
     {
         private bool _present = present;
         public int Pulls { get; private set; }
         public int Runs { get; private set; }
         public int Builds { get; private set; }
+        public int Proxies { get; private set; }
+        public int RemovedProxies { get; private set; }
+        public int RemovedNetworks { get; private set; }
         public Task<ProcessResult> RunAsync(string command, IReadOnlyList<string> args, string? input, int timeoutSeconds, CancellationToken ct)
         {
             ProcessResult result = new(0, "", "");
             if (command == "/sbin/mount") result = new(0, "disk on " + storage + " (apfs)", "");
             else if (command == "/usr/bin/id") result = new(0, "1000", "");
-            else if (args.Count > 1 && args[0] == "image" && args[1] == "inspect") result = _present ? new(0, compatible ? "1\n" : "2\n", "") : new(1, "", "missing");
+            else if (args.Count > 1 && args[0] == "image" && args[1] == "inspect") result = _present ? new(0, compatible ? "2\n" : "1\n", "") : new(1, "", "missing");
             else if (args.FirstOrDefault() == "pull") { Pulls++; _present = !pullFails; result = new(pullFails ? 1 : 0, "", pullFails ? "registry unavailable" : ""); }
             else if (args.FirstOrDefault() == "build") Builds++;
-            else if (args.FirstOrDefault() == "run") { Runs++; result = new(0, "{\"exit_code\":0,\"stdout\":\"42\\n\"}", ""); }
+            else if (args.Count > 1 && args[0] == "network" && args[1] == "create")
+            {
+                if (!args.Contains("--internal") || !args.Contains("com.docker.network.bridge.gateway_mode_ipv4=isolated")) throw new Exception("Network lacks isolated gateway.");
+                result = new(networkFails ? 1 : 0, "", "isolated mode unavailable");
+            }
+            else if (args.FirstOrDefault() == "create")
+            {
+                Proxies++;
+                if (args.Contains("--mount") || !args.Contains("65534:65534") || !args.Contains("net.ipv4.ip_forward=0")) throw new Exception("Unsafe egress proxy arguments.");
+            }
+            else if (args.Count > 1 && args[0] == "rm" && args.Last().EndsWith("-egress")) RemovedProxies++;
+            else if (args.Count > 1 && args[0] == "network" && args[1] == "rm") RemovedNetworks++;
+            else if (args.FirstOrDefault() == "run")
+            {
+                if (!args.Contains("--network") || !args.Contains("HTTPS_PROXY=http://playground-egress:3128")) throw new Exception("Task bypasses egress isolation.");
+                Runs++; result = new(0, "{\"exit_code\":0,\"stdout\":\"42\\n\"}", "");
+            }
             return Task.FromResult(result);
         }
     }

@@ -1,17 +1,48 @@
 """Exercise the image's stdin protocol using the same bounds and mounts as Playground."""
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import uuid
 
 image = sys.argv[1]
 protocol = subprocess.check_output(['docker', 'image', 'inspect', '--format',
     '{{ index .Config.Labels "io.shiroka.playground.protocol" }}', image], text=True).strip()
-assert protocol == '1', protocol
+assert protocol == '2', protocol
 
-with tempfile.TemporaryDirectory(prefix='playground-image-') as temporary:
+
+@contextmanager
+def egress():
+    name = 'playground-smoke-' + uuid.uuid4().hex
+    network, proxy = name + '-net', name + '-egress'
+    try:
+        subprocess.run(['docker', 'network', 'create', '--internal', '--opt',
+                        'com.docker.network.bridge.gateway_mode_ipv4=isolated', network], check=True, capture_output=True)
+        subprocess.run(['docker', 'create', '--name', proxy, '--network', 'bridge', '--cpus', '0.1', '--memory', '64m',
+                        '--memory-swap', '64m', '--pids-limit', '32', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+                        '--read-only', '--init', '--user', '65534:65534', '--sysctl', 'net.ipv4.ip_forward=0',
+                        '--entrypoint', 'python', image, '/sandbox_proxy.py', 'playground-egress'], check=True, capture_output=True)
+        subprocess.run(['docker', 'network', 'connect', '--alias', 'playground-egress', network, proxy], check=True, capture_output=True)
+        subprocess.run(['docker', 'start', proxy], check=True, capture_output=True)
+        subprocess.run(['docker', 'exec', proxy, 'python', '-c', """
+import socket,time
+for attempt in range(50):
+    try:
+        socket.create_connection(('playground-egress',3128),timeout=1).close()
+        break
+    except OSError:
+        if attempt == 49: raise
+        time.sleep(0.1)
+"""], check=True, capture_output=True)
+        yield network
+    finally:
+        subprocess.run(['docker', 'rm', '-f', proxy], capture_output=True)
+        subprocess.run(['docker', 'network', 'rm', network], capture_output=True)
+
+with tempfile.TemporaryDirectory(prefix='playground-image-') as temporary, egress() as network:
     root = Path(temporary).resolve()
     work, permanent = root / 'work', root / 'permanent'
     work.mkdir()
@@ -23,6 +54,9 @@ with tempfile.TemporaryDirectory(prefix='playground-image-') as temporary:
         command = ['docker', 'run', '--rm', '-i', '--cpus', '2', '--memory', '1536m', '--memory-swap', '1536m',
             '--pids-limit', '128', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--read-only', '--init',
             '--user', str(os.getuid()) + ':' + str(os.getgid()), '--tmpfs', '/tmp:rw,nosuid,nodev,size=64m',
+            '--network', network, '--env', 'HTTP_PROXY=http://playground-egress:3128',
+            '--env', 'HTTPS_PROXY=http://playground-egress:3128', '--env', 'http_proxy=http://playground-egress:3128',
+            '--env', 'https_proxy=http://playground-egress:3128', '--env', 'NO_PROXY=', '--env', 'no_proxy=',
             '--mount', 'type=bind,source=' + str(work) + ',target=/workspace',
             '--mount', 'type=bind,source=' + str(permanent) + ',target=/permanent,readonly', image]
         process = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, timeout=90)
@@ -65,3 +99,41 @@ print('runtime-ok')
     result = call({'action': 'run', 'code': "print('x'*20000)", 'timeout': 10})
     assert result['output_truncated'] and len(result['stdout']) == 16000, result
     print('PASS: TimeoutAndOutputBounds (terminate script and truncate large output)')
+    result = call({'action': 'exec', 'timeout': 60, 'code': """
+set -eu
+test "$(id -u)" != 0
+mkdir -p nested
+node -e 'process.stdout.write(JSON.stringify({answer:6*7}))' | jq -r .answer > nested/answer.txt
+curl -fsS --max-time 30 https://pypi.org/simple/six/ > nested/public.html
+ffmpeg -hide_banner -loglevel error -f lavfi -i sine=frequency=440:duration=0.1 nested/tone.mp3
+git --version
+g++ --version | head -n 1
+zip -q nested/results.zip output.csv nested/answer.txt
+mkdir -p "$HOME/.local/bin"
+printf '%s\\n' '#!/bin/sh' 'echo tool-ok' > "$HOME/.local/bin/my-tool"
+chmod +x "$HOME/.local/bin/my-tool"
+"""})
+    assert result['exit_code'] == 0, result
+    result = call({'action': 'exec', 'code': "test \"$(cat answer.txt)\" = 42 && test -s tone.mp3 && my-tool", 'working_directory': 'nested', 'timeout': 10})
+    assert result['exit_code'] == 0 and result['working_directory'] == 'nested' and result['stdout'] == 'tool-ok\n', result
+    result = call({'action': 'exec', 'code': 'false | cat', 'timeout': 10})
+    assert result['exit_code'] != 0, result
+    print('PASS: ShellToolsAndPersistence (Bash/Node/jq/curl/ffmpeg/git/compiler/zip, workdir, task tools and pipefail)')
+    result = call({'action': 'run', 'timeout': 30, 'code': """
+import socket, urllib.request, urllib.error
+for url in ['http://127.0.0.1/', 'http://10.0.0.1/', 'http://169.254.169.254/',
+            'http://host.docker.internal/', 'https://192.168.1.1/', 'http://[::1]/', 'http://1.1.1.1:22/']:
+    try: urllib.request.urlopen(url, timeout=3)
+    except urllib.error.HTTPError as e: assert e.code == 403, (url, str(e))
+    except urllib.error.URLError as e: assert '403' in str(e), (url, str(e))
+    else: raise AssertionError('private destination allowed: '+url)
+for host in ['1.1.1.1','10.0.0.1','host.docker.internal']:
+    try: socket.create_connection((host,443),timeout=2)
+    except OSError: pass
+    else: raise AssertionError('direct connection allowed: '+host)
+print('egress-isolated')
+"""})
+    assert result['exit_code'] == 0 and result['stdout'] == 'egress-isolated\n', result
+    result = call({'action': 'exec', 'code': 'sleep 60 & wait', 'timeout': 1})
+    assert result['timed_out'] and result['exit_code'] != 0, result
+    print('PASS: ShellTimeoutAndNetworkIsolation (public HTTPS works, proxy blocks private/host/metadata, direct bypass fails, child processes time out)')

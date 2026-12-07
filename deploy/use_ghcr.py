@@ -31,7 +31,7 @@ assert hashlib.sha256((root / dll.name).read_bytes()).hexdigest() == expected_dl
 subprocess.run(['/usr/local/bin/docker', 'pull', image], check=True)
 protocol = subprocess.check_output(['/usr/local/bin/docker', 'image', 'inspect', '--format',
     '{{ index .Config.Labels "io.shiroka.playground.protocol" }}', image], text=True).strip()
-assert protocol == '1'
+assert protocol == '2'
 text, count = re.subn(r'(?m)^sandbox_image\s*=.*$', 'sandbox_image = ' + json.dumps(image), original.decode('utf-8-sig'))
 assert count == 1
 updated = tomllib.loads(text)
@@ -51,6 +51,11 @@ try:
         'code': "import sys; assert sys.prefix == '/permanent/envs/main'; print('ghcr-runtime-ok')"}}})['result']
     execution = json.loads(result['details']) if result['ok'] else result
     assert execution.get('exit_code') == 0 and execution['stdout'] == 'ghcr-runtime-ok\n', execution
+    result = post('plugins/ShiroBot.Plugin.Playground/pages/playground/events', {'event': {
+        'kind': 'submit', 'element': 'shell', 'values': {'environment': 'main',
+        'command': "test \"$(python -c 'import sys; print(sys.prefix)')\" = /permanent/envs/main && node -e 'console.log(6*7)'"}}})['result']
+    execution = json.loads(result['details']) if result['ok'] else result
+    assert execution.get('exit_code') == 0 and execution['stdout'] == '42\n', execution
     assert files() == before, 'Permanent content changed'
     assert hashlib.sha256(dll.read_bytes()).hexdigest() == expected_dll
 except Exception:

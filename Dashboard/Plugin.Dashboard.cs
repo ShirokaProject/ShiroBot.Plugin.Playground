@@ -6,7 +6,7 @@ namespace ShiroBot.Plugin.Playground;
 public sealed partial class Plugin
 {
     private void RegisterDashboard() => Context.Lifetime.Track(Context.Dashboard.AddPage("playground", "Playground", RenderDashboardAsync,
-        icon: "terminal", description: "Python 沙盒、永久环境和存储管理", order: 25));
+        icon: "terminal", description: "Linux 沙盒、永久环境和存储管理", order: 25));
 
     private async Task<UiNode> RenderDashboardAsync(DashboardContext page, CancellationToken ct)
     {
@@ -22,6 +22,7 @@ public sealed partial class Plugin
                 Ui.Metric("临时任务", value["temporary_tasks"]!.ToJsonString(), $"{Settings.RetentionHours} 小时后自动回收")),
                 Ui.Text(Settings.AllowEveryone ? "聊天调用：所有人可用" : "聊天调用：仅管理员"),
                 Ui.Text("永久环境：" + string.Join("、", environments)),
+                Ui.Text("Bash / Python / Node.js / ffmpeg；联网仅限代理转发公网 HTTP(S)，禁止宿主及内网访问。"),
                 _lastError is { Length: > 0 } error ? Ui.Notice(error, "warning") : null,
                 Ui.Button("refresh", "刷新", (_, _) => Task.FromResult(DashboardResult.Done())),
                 Ui.Button("cleanup", "清理到期临时任务", async (_, token) => await DashboardActionAsync(async () =>
@@ -30,6 +31,15 @@ public sealed partial class Plugin
         catch (Exception ex) when (!ct.IsCancellationRequested) { status = Ui.Notice("沙盒暂不可用：" + ex.Message, "warning"); }
 
         return Ui.Column(status,
+            Ui.Card("运行 Shell 命令", Ui.Text("独立管理任务；文件保留 24 小时。系统和永久区只读，临时工具可安装到 $HOME。"),
+                Ui.Form("shell").Text("environment", "Python 环境", value: "default")
+                    .TextArea("command", "Bash 命令", required: true, maxLength: 200000, value: "uname -a; python --version; node --version; ffmpeg -version | head -n 1")
+                    .Submit("执行", async (form, _, token) => await DashboardActionAsync(async () =>
+                    {
+                        var result = await _engine.ExecuteAsync("dashboard", Guid.NewGuid().ToString("N"), "exec", form.Get<string>("command"), [], form.Get<string>("environment"),
+                            Settings.TimeoutSeconds, [], [], () => Context.CreateTempDirectory(TimeSpan.FromHours(1)).Path, token).ConfigureAwait(false);
+                        return result.Result.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+                    }).ConfigureAwait(false))),
             Ui.Card("试运行 Python", Ui.Text("使用独立管理任务，不向聊天发送消息。"),
                 Ui.Form("run").Text("environment", "永久环境", value: "default").TextArea("code", "Python 代码", required: true, maxLength: 200000, value: "print(6 * 7)")
                     .Submit("运行", async (form, _, token) => await DashboardActionAsync(async () =>

@@ -29,6 +29,17 @@ try:
     details = json.loads(submit('run', {'environment': 'main', 'code': "import sys; assert sys.prefix == '/permanent/envs/main'; print(6*7)"}))
     assert details['exit_code'] == 0 and details['stdout'] == '42\n', details
     print('PASS: InstalledDashboardRun (loaded page, original main environment, real Python execution)')
+    details = json.loads(submit('shell', {'environment': 'main', 'command': """
+set -eu
+test "$(python -c 'import sys; print(sys.prefix)')" = /permanent/envs/main
+node -e 'process.stdout.write(JSON.stringify({answer:6*7}))' | jq -r .answer
+ffmpeg -hide_banner -loglevel error -f lavfi -i sine=frequency=440:duration=0.1 tone.mp3
+test -s tone.mp3
+curl -fsS --max-time 30 https://pypi.org/simple/six/ >/dev/null
+test "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://169.254.169.254/)" = 403
+"""}))
+    assert details['exit_code'] == 0 and details['stdout'] == '42\n', details
+    print('PASS: InstalledDashboardShell (permanent Python, Node/jq/ffmpeg, public HTTPS, metadata access blocked)')
     submit('create-env', {'environment': name, 'packages': 'six==1.17.0'})
     submit('install-permanent', {'environment': name, 'packages': 'packaging==25.0'})
     content = b'permanent-dashboard-upload\n'
