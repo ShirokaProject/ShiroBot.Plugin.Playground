@@ -1,0 +1,115 @@
+using System.Text.Json.Nodes;
+using ShiroBot.Plugin.Playground;
+using ShiroBot.Plugin.Playground.Sandbox;
+
+static void Check(bool condition, string message) { if (!condition) throw new Exception(message); }
+var temporary = Path.GetTempPath();
+if (OperatingSystem.IsMacOS() && temporary.StartsWith("/var/", StringComparison.Ordinal)) temporary = "/private" + temporary;
+var local = Path.Combine(temporary, "playground-verification-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(local);
+try
+{
+    await ImagePreparationChecks.RunAsync(local);
+    // Use an injected clock/free-space source to exercise eviction without filling any real disk.
+    var settings = new PlaygroundConfig { ReserveMiB = 16 };
+    double now = 100000;
+    long free = 1024L * 1024 * 1024;
+    var store = new WorkspaceStore(Path.Combine(local, "storage"), Path.Combine(local, "state"), () => settings, () => now, () => free);
+    store.Initialize();
+    var permanent = Path.Combine(store.Permanent, "files", "keep.txt");
+    File.WriteAllText(permanent, "permanent");
+    var old = store.Open("alice", new string('a', 32));
+    Directory.CreateDirectory(Path.Combine(old.Directory, ".packages"));
+    File.WriteAllText(Path.Combine(old.Directory, ".packages", "package.py"), "temporary");
+    now += 86400;
+    Check(store.Cleanup().SequenceEqual(new[] { old.Id }) && !Directory.Exists(old.Directory) && File.ReadAllText(permanent) == "permanent", "Expired task/packages cleanup affected permanent content.");
+    Console.WriteLine("PASS: ExpiryPreservesPermanent (24-hour task/package expiry)");
+    var first = store.Open("alice", new string('b', 32)); now++;
+    var second = store.Open("bob", new string('c', 32));
+    free = 0;
+    try { store.Cleanup(exclude: second.Id); throw new Exception("Full storage was accepted."); }
+    catch (IOException) { }
+    Check(!Directory.Exists(first.Directory) && Directory.Exists(second.Directory) && File.ReadAllText(permanent) == "permanent", "Space eviction removed active/permanent data or kept the old task.");
+    free = 1024L * 1024 * 1024;
+    foreach (var path in new[] { "../keep.txt", "/etc/passwd", ".packages/package.py", "a/../b" })
+    {
+        try { WorkspaceStore.SafePath(second.Directory, path); throw new Exception("Unsafe path accepted."); }
+        catch (ArgumentException) { }
+    }
+    File.CreateSymbolicLink(Path.Combine(second.Directory, "escape"), permanent);
+    try { WorkspaceStore.SafePath(second.Directory, "escape", true); throw new Exception("Symlink accepted."); }
+    catch (ArgumentException) { }
+    store.Remove(second.Id);
+    Check(File.ReadAllText(permanent) == "permanent", "Task deletion followed a symlink.");
+    Console.WriteLine("PASS: EvictionAndPaths (full storage, active-task exclusion, traversal and symlink rejection)");
+
+    if (!args.Contains("--live")) return;
+    var config = new PlaygroundConfig { StoragePath = args[1], DiskImagePath = args[2], StatePath = Path.Combine(local, "live-state") };
+    if (args.Length > 3) config.SandboxImage = args[3];
+    var engine = new SandboxEngine(Path.Combine(local, "engine"), () => config);
+    var turn = Guid.NewGuid().ToString("N");
+    var environment = "verify_" + Guid.NewGuid().ToString("N")[..12];
+    string Snapshots() { var path = Path.Combine(local, "snapshots"); Directory.CreateDirectory(path); return path; }
+    async Task<RunResult> Run(string code, IReadOnlyList<InputFile>? inputs = null, IReadOnlyList<string>? outputs = null, string? env = null, int timeout = 120, string? task = null)
+    {
+        var result = await engine.ExecuteAsync("verification", task ?? turn, "run", code, [], env, timeout, inputs ?? [], outputs ?? [], Snapshots, default);
+        Check(result.Result["exit_code"]!.GetValue<int>() == 0, result.Result.ToJsonString());
+        return result;
+    }
+    try
+    {
+        var status = await engine.StatusAsync(default);
+        Check(status["storage_gib"]!.GetValue<int>() == 20 && status["cpu_cores"]!.GetValue<double>() == 2 && status["memory_mib"]!.GetValue<int>() == 1536, "Wrong sandbox resource budget.");
+        await Run("""
+            from pathlib import Path
+            import errno
+            assert Path('/sys/fs/cgroup/memory.max').read_text().strip() == str(1536*1024*1024)
+            assert Path('/sys/fs/cgroup/memory.swap.max').read_text().strip() == '0'
+            quota, period = map(int, Path('/sys/fs/cgroup/cpu.max').read_text().split())
+            assert quota / period == 2
+            assert Path('/sys/fs/cgroup/pids.max').read_text().strip() == '128'
+            for path in ['/permanent/files/cannot-write.txt', '/cannot-write.txt']:
+                try: Path(path).write_text('no')
+                except OSError as e: assert e.errno in [errno.EROFS, errno.EACCES]
+                else: raise AssertionError('writable protected path')
+            assert not Path('/var/run/docker.sock').exists()
+            print('limits-ok')
+            """);
+        Console.WriteLine("PASS: ContainerLimits (2 CPU, 1536 MiB, no swap, 128 PIDs, read-only permanent/root, no Docker socket)");
+        var input = Path.Combine(local, "input.csv");
+        File.WriteAllText(input, "x,y\n1,2\n");
+        var files = await Run("""
+            from pathlib import Path
+            import wave, base64
+            assert Path('input.csv').read_text() == 'x,y\n1,2\n'
+            Path('output.csv').write_text('sum\n3\n')
+            Path('plot.png').write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aL1sAAAAASUVORK5CYII='))
+            with wave.open('tone.wav','wb') as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b'\x00\x00'*160)
+            """, [new("input.csv", input, new FileInfo(input).Length)], ["output.csv", "plot.png", "tone.wav"]);
+        Check(files.Files.Count == 3 && File.ReadAllText(files.Files[0].Path) == "sum\n3\n" && files.Files[1].Mime == "image/png" && files.Files[2].Mime == "audio/wav", "File output snapshots failed.");
+        var pip = await engine.ExecuteAsync("verification", turn, "install", null, ["humanize==4.14.0"], null, 240, [], [], Snapshots, default);
+        Check(pip.Result["exit_code"]!.GetValue<int>() == 0, pip.Result.ToJsonString());
+        await Run("import humanize; assert humanize.intcomma(12345) == '12,345'; print('temporary-pip-ok')");
+        await Run("from pathlib import Path; assert not Path('input.csv').exists(); import importlib.util; assert importlib.util.find_spec('humanize') is None", task: new string('d', 32));
+        Console.WriteLine("PASS: FilesAndTemporaryPackages (real CSV/image/audio snapshots, pip reused in same task, separate-task isolation)");
+        await engine.MaintainEnvironmentAsync(environment, ["six==1.17.0"], true, default);
+        await engine.MaintainEnvironmentAsync(environment, ["packaging==25.0"], false, default);
+        await Run("import six, packaging; assert six.__version__ == '1.17.0'; assert packaging.__version__ == '25.0'; print('permanent-pip-ok')", env: environment);
+        await Run("import sys; assert sys.prefix == '/permanent/envs/main'", env: "main");
+        var timeout = await engine.ExecuteAsync("verification", turn, "run", "import subprocess,time; subprocess.Popen(['python','-c','import time;time.sleep(300)']); time.sleep(300)", [], null, 1, [], [], Snapshots, default);
+        Check(timeout.Result["timed_out"]!.GetValue<bool>(), "Long-running subprocesses did not time out.");
+        await engine.ResetAsync("verification", turn, default);
+        await Run("from pathlib import Path; import importlib.util; assert not Path('output.csv').exists(); assert importlib.util.find_spec('humanize') is None", env: environment);
+        Check(Directory.Exists(Path.Combine(engine.Store.Permanent, "envs", "main")) && Directory.Exists(Path.Combine(engine.Store.Permanent, "envs", environment)), "Reset deleted a permanent environment.");
+        Console.WriteLine("PASS: PermanentEnvironmentAndTimeout (create/install/use, existing main environment, process-tree termination, reset preserves permanent)");
+    }
+    finally
+    {
+        await engine.ResetAsync("verification", turn, default);
+        await engine.ResetAsync("verification", new string('d', 32), default);
+        var createdEnvironment = Path.Combine(engine.Store.Permanent, "envs", environment);
+        if (Directory.Exists(createdEnvironment)) Directory.Delete(createdEnvironment, true);
+    }
+}
+finally { Directory.Delete(local, true); }

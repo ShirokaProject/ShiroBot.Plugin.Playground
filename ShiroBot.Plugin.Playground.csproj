@@ -1,0 +1,21 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Version>0.1.0</Version>
+    <UseRuntimeAsync>true</UseRuntimeAsync>
+    <Features>$(Features);runtime-async=on</Features>
+    <ShiroBotPluginPackagingEnabled Condition="'$(Configuration)' == 'Release'">true</ShiroBotPluginPackagingEnabled>
+    <ShiroBotDevelopmentHostEnabled>false</ShiroBotDevelopmentHostEnabled>
+    <ShiroBotPluginSharedAssemblies>ShiroBot.Model.QQ;ShiroBot.Model.Discord;ShiroBot.Model.Telegram</ShiroBotPluginSharedAssemblies>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="ShiroBot.SDK" Version="1.0.2" />
+    <Compile Remove="Tests/**/*.cs" />
+    <InternalsVisibleTo Include="ShiroBot.Plugin.Playground.Verification" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,10 @@
+bin/
+obj/
+.idea/
+.DS_Store
+data/
+config.toml
+*.user
+*.binlog
+__pycache__/
+.playwright-mcp/
