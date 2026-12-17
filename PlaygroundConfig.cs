@@ -9,11 +9,13 @@ public sealed class PlaygroundConfig
     [ConfigField("启用 Shell 和 Python 沙盒工具。", Label = "启用", Group = "access", GroupLabel = "使用权限")]
     public bool Enabled { get; set; } = true;
     [ConfigField("允许普通用户通过插件服务调用沙盒；永久环境维护仅在管理员 Dashboard 提供。", Label = "所有人可用", Group = "access", GroupLabel = "使用权限")]
-    public bool AllowEveryone { get; set; } = true;
+    public bool AllowEveryone { get; set; }
     [ConfigField("Docker 命令位置。macOS 默认使用 OrbStack 的 /usr/local/bin/docker。", Label = "Docker 路径", Group = "runtime", GroupLabel = "运行环境")]
     public string DockerPath { get; set; } = OperatingSystem.IsMacOS() ? "/usr/local/bin/docker" : "docker";
     [ConfigField("Playground 的专用 GHCR 镜像；支持版本标签或 @sha256 摘要。首次使用缺少镜像时自动拉取，修改后需重载。", Label = "沙盒镜像", Group = "runtime", GroupLabel = "运行环境")]
     public string SandboxImage { get; set; } = "ghcr.io/shirokaproject/playground-python:0.2.1";
+    [ConfigField("pip 下载源；默认使用清华大学镜像，留空使用 PyPI 官方源。", Label = "pip 源", Group = "runtime", GroupLabel = "运行环境")]
+    public string PipIndexUrl { get; set; } = "https://pypi.tuna.tsinghua.edu.cn/simple";
     [ConfigField("所有任务共用此计算预算，每次只运行一个任务容器。执行期间另有上限 0.1 核 / 64 MiB 的联网代理。", Label = "CPU 核数", Min = 0.25, Max = 32, Group = "resources", GroupLabel = "资源限制")]
     public double CpuCores { get; set; } = 2;
     [ConfigField("容器内存上限，禁用额外交换空间。", Label = "内存 MiB", Min = 128, Max = 65536, Group = "resources", GroupLabel = "资源限制")]
@@ -42,5 +44,8 @@ public sealed class PlaygroundConfig
             throw new ArgumentException("沙盒资源限制超出有效范围。");
         if (string.IsNullOrWhiteSpace(DockerPath) ||
             string.IsNullOrWhiteSpace(SandboxImage) || SandboxImage.StartsWith('-')) throw new ArgumentException("Docker 和镜像名称不能为空或以 - 开头。");
+        if (!string.IsNullOrWhiteSpace(PipIndexUrl) &&
+            (!Uri.TryCreate(PipIndexUrl.Trim(), UriKind.Absolute, out var index) || index.Scheme is not ("http" or "https")))
+            throw new ArgumentException("pip 源必须是 http 或 https URL，或留空使用官方源。");
     }
 }
