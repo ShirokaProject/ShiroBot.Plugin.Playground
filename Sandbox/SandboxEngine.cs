@@ -19,6 +19,7 @@ internal sealed partial class SandboxEngine
     private readonly SemaphoreSlim _slot = new(1);
     private readonly string _data;
     private readonly string _owner;
+    private SandboxIdentity _identity = null!;
     private bool _storageReady;
     private bool _imageReady;
     public WorkspaceStore Store { get; }
@@ -63,7 +64,11 @@ internal sealed partial class SandboxEngine
                 if (attached.ExitCode != 0) throw new IOException("挂载沙盒磁盘失败：" + attached.Error);
             }
         }
+        _identity = await SandboxIdentity.ResolveAsync(_process, ct).ConfigureAwait(false);
         Store.Initialize();
+        _identity.PrepareDirectory(Store.Permanent, writable: false);
+        foreach (var folder in new[] { "files", "envs", "packages" })
+            _identity.PrepareDirectory(Path.Combine(Store.Permanent, folder), writable: false);
         _storageReady = true;
     }
 
@@ -112,23 +117,18 @@ internal sealed partial class SandboxEngine
         return "/permanent/envs/" + environment + "/bin/python";
     }
 
-    private async Task<string> UserAsync(CancellationToken ct)
-    {
-        if (OperatingSystem.IsWindows()) return "1000:1000";
-        var uid = await _process.RunAsync("/usr/bin/id", ["-u"], null, 5, ct).ConfigureAwait(false);
-        var gid = await _process.RunAsync("/usr/bin/id", ["-g"], null, 5, ct).ConfigureAwait(false);
-        if (uid.ExitCode != 0 || gid.ExitCode != 0 || !int.TryParse(uid.Output.Trim(), out var user) || !int.TryParse(gid.Output.Trim(), out var group)) throw new IOException("无法获取执行用户身份。");
-        return user + ":" + group;
-    }
-
-    internal async Task<IReadOnlyList<string>> ContainerArgumentsAsync(string name, Workspace workspace, CancellationToken ct)
+    private List<string> ContainerArguments(string name, string network, int tempMiB = 64)
     {
         var config = _config();
-        return ["run", "--rm", "-i", "--name", name, "--label", "uk.greepar.playground.owner=" + _owner,
+        var arguments = new List<string> {
+            "run", "--rm", "--name", name, "--label", "uk.greepar.playground.owner=" + _owner,
             "--cpus", config.CpuCores.ToString(CultureInfo.InvariantCulture), "--memory", config.MemoryMiB + "m", "--memory-swap", config.MemoryMiB + "m",
-            "--pids-limit", "128", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--init", "--user", await UserAsync(ct).ConfigureAwait(false),
-            "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m", "--log-driver", "none", "--mount", "type=bind,source=" + workspace.Directory + ",target=/workspace",
-            "--mount", "type=bind,source=" + Store.Permanent + ",target=/permanent,readonly", config.SandboxImage];
+            "--pids-limit", "128", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--init", "--user", _identity.DockerUser,
+            "--tmpfs", $"/tmp:rw,nosuid,nodev,size={tempMiB}m", "--log-driver", "none" };
+        arguments.AddRange(EgressArguments(network));
+        if (!string.IsNullOrWhiteSpace(config.PipIndexUrl))
+            arguments.AddRange(["--env", "PIP_INDEX_URL=" + config.PipIndexUrl.Trim()]);
+        return arguments;
     }
 
     internal async Task<RunResult> ExecuteAsync(string owner, string turn, string action, string? code, IReadOnlyList<string> packages,
@@ -146,6 +146,7 @@ internal sealed partial class SandboxEngine
             var work = Store.Open(owner, turn);
             try
             {
+                _identity.PrepareDirectory(work.Directory, writable: true);
                 long required = action == "install" ? 64L * 1024 * 1024 : 0;
                 var imported = new JsonArray();
                 foreach (var input in inputs)
@@ -167,7 +168,7 @@ internal sealed partial class SandboxEngine
                         filename = Path.GetFileNameWithoutExtension(filename) + "-" + Guid.NewGuid().ToString("N")[..6] + extension;
                         destination = WorkspaceStore.SafePath(work.Directory, filename);
                     }
-                    await CopyBoundedAsync(input.Path, destination, ct).ConfigureAwait(false);
+                    await CopyBoundedAsync(input.Path, destination, ct, import: true).ConfigureAwait(false);
                     imported.Add(new JsonObject { ["name"] = input.Name, ["path"] = filename });
                 }
                 var request = new JsonObject { ["action"] = action, ["python"] = Python(environment), ["timeout"] = Math.Clamp(timeoutSeconds, 1, _config().TimeoutSeconds) };
@@ -185,8 +186,9 @@ internal sealed partial class SandboxEngine
                 await using var network = await OpenEgressAsync(name, ct).ConfigureAwait(false);
                 try
                 {
-                    var arguments = (await ContainerArgumentsAsync(name, work, ct).ConfigureAwait(false)).ToList();
-                    arguments.InsertRange(arguments.Count - 1, EgressArguments(network.Network));
+                    var arguments = ContainerArguments(name, network.Network);
+                    arguments.AddRange(["-i", "--mount", "type=bind,source=" + work.Directory + ",target=/workspace",
+                        "--mount", "type=bind,source=" + Store.Permanent + ",target=/permanent,readonly", _config().SandboxImage]);
                     result = await DockerAsync(arguments, request["timeout"]!.GetValue<int>() + 30, ct, request.ToJsonString()).ConfigureAwait(false);
                 }
                 finally { await DockerAsync(["rm", "-f", name], 20, CancellationToken.None, check: false).ConfigureAwait(false); }
@@ -216,7 +218,7 @@ internal sealed partial class SandboxEngine
         finally { _slot.Release(); }
     }
 
-    private async Task CopyBoundedAsync(string source, string destination, CancellationToken ct)
+    private async Task CopyBoundedAsync(string source, string destination, CancellationToken ct, bool import = false)
     {
         await using var input = File.OpenRead(source);
         await using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
@@ -231,6 +233,7 @@ internal sealed partial class SandboxEngine
                 if (total > _config().MaxFileMiB * 1024L * 1024) throw new IOException("文件超过传输限制。");
                 await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
             }
+            if (import) _identity.SetAccess(output.SafeFileHandle, writable: true);
         }
         catch { output.Close(); File.Delete(destination); throw; }
     }
@@ -251,7 +254,7 @@ internal sealed partial class SandboxEngine
             return new JsonObject { ["cpu_cores"] = _config().CpuCores, ["memory_mib"] = _config().MemoryMiB, ["storage_gib"] = _config().StorageGiB,
                 ["used_bytes"] = Store.UsedBytes(), ["available_bytes"] = Store.AvailableBytes(), ["retention_hours"] = _config().RetentionHours,
                 ["temporary_tasks"] = Store.Records().Count, ["environments"] = new JsonArray(Store.Environments().Select(name => (JsonNode?)JsonValue.Create(name)).ToArray()),
-                ["allow_everyone"] = _config().AllowEveryone, ["sandbox_image"] = _config().SandboxImage, ["image_ready"] = _imageReady,
+                ["container_user"] = _identity.DockerUser, ["allow_everyone"] = _config().AllowEveryone, ["sandbox_image"] = _config().SandboxImage, ["image_ready"] = _imageReady,
                 ["execution"] = "bash/python", ["network"] = "public HTTP(S) proxy only; private and host destinations blocked" };
         }
         finally { _slot.Release(); }
@@ -289,20 +292,27 @@ internal sealed partial class SandboxEngine
             await using var network = await OpenEgressAsync("shirobot-playground-admin-" + Guid.NewGuid().ToString("N"), ct).ConfigureAwait(false);
             async Task<string> Run(string python, IReadOnlyList<string> command)
             {
-                var admin = new Workspace("admin", Store.Temporary);
                 var name = "shirobot-playground-admin-" + Guid.NewGuid().ToString("N");
-                var args = (await ContainerArgumentsAsync(name, admin, ct).ConfigureAwait(false)).ToList();
-                args.Remove("-i");
-                var mountIndex = args.FindIndex(arg => arg.EndsWith(",target=/permanent,readonly", StringComparison.Ordinal));
-                args[mountIndex] = args[mountIndex].Replace(",readonly", "", StringComparison.Ordinal);
-                args.InsertRange(args.Count - 1, ["--entrypoint", python, "--env", "HOME=/workspace", "--env", "TMPDIR=/tmp"]);
-                args.InsertRange(args.Count - 1, EgressArguments(network.Network));
+                var args = ContainerArguments(name, network.Network, tempMiB: 512);
+                args.AddRange(["--tmpfs", $"/workspace:rw,nosuid,nodev,size=64m,uid={_identity.Uid},gid={_identity.Gid},mode=0700",
+                    "--mount", $"type=bind,source={path},target={remote}", "--entrypoint", python,
+                    "--env", "HOME=/workspace", "--env", "TMPDIR=/tmp", _config().SandboxImage]);
                 args.AddRange(command);
                 try { var result = await DockerAsync(args, 300, ct).ConfigureAwait(false); return result.Output + result.Error; }
                 finally { await DockerAsync(["rm", "-f", name], 20, CancellationToken.None, check: false).ConfigureAwait(false); }
             }
             var output = "";
-            if (create) output = await Run("python", ["-m", "venv", remote]).ConfigureAwait(false);
+            if (create) Directory.CreateDirectory(path);
+            try
+            {
+                _identity.PrepareWritableTree(path);
+                if (create) output = await Run("python", ["-m", "venv", remote]).ConfigureAwait(false);
+            }
+            catch
+            {
+                if (create && !Directory.EnumerateFileSystemEntries(path).Any()) Directory.Delete(path);
+                throw;
+            }
             if (packages.Count > 0) output += await Run(remote + "/bin/python", ["-m", "pip", "install", "--no-cache-dir", "--no-input", "--", .. packages]).ConfigureAwait(false);
             return output.Length == 0 ? "永久环境已创建；自动清理不会删除此环境。" : output;
         }
@@ -320,6 +330,7 @@ internal sealed partial class SandboxEngine
             var target = WorkspaceStore.SafePath(Path.Combine(Store.Permanent, "files"), filename);
             await using var stream = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             await stream.WriteAsync(content, ct).ConfigureAwait(false);
+            _identity.SetAccess(stream.SafeFileHandle, writable: false);
         }
         finally { _slot.Release(); }
     }

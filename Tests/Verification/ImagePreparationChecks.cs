@@ -29,8 +29,8 @@ internal static class ImagePreparationChecks
             catch (IOException) when (!compatible || pullFails || networkFails) { }
             if (succeeded != (compatible && !pullFails && !networkFails) || process.Pulls != (present ? 0 : 1) || process.Runs != (succeeded ? 2 : 0) || process.Builds != 0)
                 throw new Exception("Incorrect image preparation behavior: " + name);
-            if (succeeded && (process.Proxies != 2 || process.RemovedProxies != 2 || process.RemovedNetworks != 2))
-                throw new Exception("Proxy or network leaked after execution: " + name);
+            if (succeeded && (process.Proxies != 2 || process.Updates != 2 || process.RemovedProxies != 2 || process.RemovedNetworks != 2))
+                throw new Exception("Proxy or network leaked or missed CPU handoff after execution: " + name);
         }
     }
 
@@ -41,6 +41,7 @@ internal static class ImagePreparationChecks
         public int Runs { get; private set; }
         public int Builds { get; private set; }
         public int Proxies { get; private set; }
+        public int Updates { get; private set; }
         public int RemovedProxies { get; private set; }
         public int RemovedNetworks { get; private set; }
         public Task<ProcessResult> RunAsync(string command, IReadOnlyList<string> args, string? input, int timeoutSeconds, CancellationToken ct)
@@ -60,12 +61,22 @@ internal static class ImagePreparationChecks
             {
                 Proxies++;
                 if (args.Contains("--mount") || !args.Contains("65534:65534") || !args.Contains("net.ipv4.ip_forward=0")) throw new Exception("Unsafe egress proxy arguments.");
+                if (!args.Contains("--cpus") || args[Array.IndexOf(args.ToArray(), "--cpus") + 1] != "0.5") throw new Exception("Proxy lacks startup CPU budget.");
+            }
+            else if (args.FirstOrDefault() == "update")
+            {
+                if (args.Count < 4 || args[1] != "--cpus" || args[2] != "0.1" || !args[3].EndsWith("-egress")) throw new Exception("Proxy CPU handoff arguments are wrong.");
+                Updates++;
             }
             else if (args.Count > 1 && args[0] == "rm" && args.Last().EndsWith("-egress")) RemovedProxies++;
             else if (args.Count > 1 && args[0] == "network" && args[1] == "rm") RemovedNetworks++;
             else if (args.FirstOrDefault() == "run")
             {
                 if (!args.Contains("--network") || !args.Contains("HTTPS_PROXY=http://playground-egress:3128")) throw new Exception("Task bypasses egress isolation.");
+                if (!args.Contains("PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple")) throw new Exception("Task ignored configured pip index.");
+                if (!args.Contains("--user") || args[Array.IndexOf(args.ToArray(), "--user") + 1] != "1000:1000") throw new Exception("Task ignored resolved non-root identity.");
+                if (!args.Any(arg => arg.StartsWith("type=bind,source=" + Path.Combine(storage, "temporary") + Path.DirectorySeparatorChar, StringComparison.Ordinal) && arg.EndsWith(",target=/workspace", StringComparison.Ordinal)) ||
+                    !args.Contains("type=bind,source=" + Path.Combine(storage, "permanent") + ",target=/permanent,readonly")) throw new Exception("Task mounts changed.");
                 Runs++; result = new(0, "{\"exit_code\":0,\"stdout\":\"42\\n\"}", "");
             }
             return Task.FromResult(result);

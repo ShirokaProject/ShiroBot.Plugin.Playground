@@ -2,7 +2,7 @@
 
 ShiroBot 的通用 Linux 沙盒插件，可执行 Bash、Python、Node.js、编译代码和处理媒体，通过 AIChat 接收附件并返回文件、图片或音频。
 
-默认任务预算为 2 核 CPU、1536 MiB 内存和 20 GiB 存储，同时只运行一个任务容器。容器以普通用户执行，根目录只读，无 Docker socket，每次仅挂载当前任务和只读永久区。执行期间有一个无挂载的联网代理，上限 0.1 核 CPU / 64 MiB 内存；调用结束后与任务容器一起移除。macOS 使用独立 APFS sparsebundle 限制磁盘容量。
+默认任务预算为 2 核 CPU、1536 MiB 内存和 20 GiB 存储，同时只运行一个任务容器。容器以普通用户执行：宿主以非 root 运行时沿用宿主 UID/GID；Linux 宿主以 root 运行时自动改用宿主机未占用的 `65532:65532`，仅将当前任务目录、导入附件和可写永久环境的属主交给该身份，永久区和根目录对其只读。根目录只读，无 Docker socket，每次仅挂载当前任务和只读永久区。执行期间有一个无挂载的联网代理，上限 0.1 核 CPU / 64 MiB 内存；调用结束后与任务容器一起移除。macOS 使用独立 APFS sparsebundle 限制磁盘容量。
 
 ## 专用容器镜像
 
@@ -32,7 +32,7 @@ Playground 仅依赖 ShiroBot SDK，发布 `playground.exec`、`playground.run`�
 
 同一轮回复共用任务、文件和临时 `.packages`；下一轮创建新任务。临时任务从创建起保留 24 小时，后台每 30 秒检查。空间不足时优先回收最久未用的已结束任务；永久内容不足以腾出空间时会拒绝执行。
 
-临时工具可放入 `$HOME/.local/bin`（已加入 PATH），npm 包可安装到任务目录，`python_install` 的包也可在 Shell 的 Python 中使用。系统目录只读，永久系统软件通过管理员维护镜像添加。
+临时工具可放入 `$HOME/.local/bin`（已加入 PATH），npm 包可安装到任务目录，`python_install` 的包也可在 Shell 的 Python 中使用。pip 默认通过清华大学国内镜像下载，可在配置 `pip_index_url` 修改或留空使用 PyPI 官方源。系统目录只读，永久系统软件通过管理员维护镜像添加。
 
 ## 网络隔离
 
@@ -48,9 +48,9 @@ Dashboard 的 **Playground** 页面可执行 Shell、试运行 Python、创建�
 - 永久文件：`<storage_path>/permanent/files`，脚本中通过 `/permanent/files` 读取。
 - 共享永久包：`<storage_path>/permanent/packages`。
 
-永久环境应在容器内通过管理页建立，宿主 macOS 的 venv 不能直接用于 Linux 容器。自动清理和 `python_reset` 都不会删除永久区。路径、镜像修改后需重载插件；已有磁盘映像保持原物理容量。
+永久环境应在容器内通过管理页建立，宿主 macOS 的 venv 不能直接用于 Linux 容器。Linux root 运行时，维护已有永久环境前会修正旧版本遗留的属主和权限；永久环境仍仅由管理页容器按需挂载可写。自动清理和 `python_reset` 都不会删除永久区。路径、镜像修改后需重载插件；已有磁盘映像保持原物理容量。
 
-默认允许所有用户调用聊天工具，可在设置中关闭「所有人可用」以限制管理员。永久区维护由宿主 Dashboard 鉴权；主动插话不能调用沙盒。
+默认仅允许管理员调用聊天工具；在设置中开启「所有人可用」后普通用户也可调用。永久区维护由宿主 Dashboard 鉴权；主动插话不能调用沙盒。
 
 其他插件也可直接调用 `playground.*`，或从最终 DLL 导入 `PlaygroundServices` 契约。接口元数据声明 `protocol=context-v1`；请求为 `{ "arguments": { ... }, "context": { ... } }`。调用方负责提供可信会话信息、32 位任务 ID `task_id` 和附件 `files`；响应为 `{ "content": "...", "files": [...] }`，文件条目包含 `local_path`、`file_name` 和 `mime`。AIChat 自动把模型选择的 `file_ids` 转成可信文件快照，宿主路径不会交给模型。
 
