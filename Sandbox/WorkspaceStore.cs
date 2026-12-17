@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 
 namespace ShiroBot.Plugin.Playground.Sandbox;
 
-internal sealed record Workspace(string Id, string Directory);
+internal sealed record Workspace(string Id, string Directory, bool Replaced = false);
 internal sealed record WorkspaceFile(string Path, long Bytes);
 internal sealed class JobRecord
 {
@@ -19,6 +19,10 @@ internal sealed class JobRecord
 internal sealed class WorkspaceStore(string storage, string state, Func<PlaygroundConfig> config,
     Func<double>? clock = null, Func<long>? freeSpace = null)
 {
+    private readonly Lock _gate = new();
+    private readonly Dictionary<string, int> _active = [];
+    internal void Pin(string id) { lock (_gate) _active[id] = _active.GetValueOrDefault(id) + 1; }
+    internal void Unpin(string id) { lock (_gate) { if (--_active[id] == 0) _active.Remove(id); } }
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
     public string Root { get; } = Path.GetFullPath(storage);
     public string State { get; } = Path.GetFullPath(state);
@@ -46,35 +50,53 @@ internal sealed class WorkspaceStore(string storage, string state, Func<Playgrou
     {
         if (string.IsNullOrWhiteSpace(relative) || relative.Length > 512 || Path.IsPathRooted(relative) || relative.Any(char.IsControl) || relative.Contains('\\') ||
             relative.Split('/').Any(part => part is "" or "." or ".." || part.StartsWith('.'))) throw new ArgumentException("必须使用任务中的非隐藏相对路径。");
+        if (OperatingSystem.IsWindows() && relative.Split('/').Any(part => part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            part.EndsWith(' ') || part.EndsWith('.') || Regex.IsMatch(part, @"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)))
+            throw new ArgumentException("文件路径包含宿主不支持的名称。");
         var full = Path.GetFullPath(Path.Combine(root, relative));
-        if (!full.StartsWith(Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal)) throw new ArgumentException("文件路径超出任务目录。");
+        if (!full.StartsWith(Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar,
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) throw new ArgumentException("文件路径超出任务目录。");
         RejectLinks(full);
         if (existing && (!File.Exists(full) || Directory.Exists(full))) throw new ArgumentException("当前任务中没有这个文件。");
         return full;
     }
 
-    internal Workspace Open(string owner, string turn)
+    internal Workspace Open(string owner, string turn, long required = 0)
     {
-        if (!Regex.IsMatch(turn, "^[a-f0-9]{32}$") || string.IsNullOrWhiteSpace(owner)) throw new ArgumentException("AIChat 未提供有效的本轮任务标识，请更新 AIChat。");
-        var id = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(owner + ":" + turn)))[..32].ToLowerInvariant();
-        Cleanup(exclude: id);
+        lock (_gate)
+        {
+        var id = TaskId(owner, turn);
+        Cleanup(required, exclude: id);
         var old = Read(id);
-        if (old is not null && Now - old.Created >= config().RetentionHours * 3600) Remove(id);
+        var replaced = old is not null && Expired(old);
+        if (replaced) Remove(id);
         var directory = Path.Combine(Temporary, id);
         RejectLinks(directory);
         Directory.CreateDirectory(directory);
         var record = Read(id) ?? new JobRecord { Job = id, Created = Now };
         record.LastUsed = Now;
         Save(record);
-        return new(id, directory);
+        return new(id, directory, replaced);
+        }
+    }
+
+    internal bool Expired(JobRecord record) => Now - Math.Max(record.Created, record.LastUsed) >= config().RetentionHours * 3600;
+
+    internal static string TaskId(string owner, string turn)
+    {
+        if (!Regex.IsMatch(turn, "^[a-f0-9]{32}$") || string.IsNullOrWhiteSpace(owner)) throw new ArgumentException("调用方未提供有效的任务标识。");
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(owner + ":" + turn)))[..32].ToLowerInvariant();
     }
 
     internal void Touch(Workspace workspace)
     {
+        lock (_gate)
+        {
         var record = Read(workspace.Id);
         if (record is null) return;
         record.LastUsed = Now;
         Save(record);
+        }
     }
 
     private JobRecord? Read(string id)
@@ -95,63 +117,104 @@ internal sealed class WorkspaceStore(string storage, string state, Func<Playgrou
         File.Move(temporary, path, overwrite: true);
     }
 
-    internal IReadOnlyList<JobRecord> Records() => Directory.EnumerateFiles(State, "*.json")
+    internal IReadOnlyList<JobRecord> Records() { lock (_gate) return Directory.EnumerateFiles(State, "*.json")
         .Select(Path.GetFileNameWithoutExtension).Where(id => id is not null && Regex.IsMatch(id, "^[a-f0-9]{32}$"))
-        .Select(id => Read(id!)).OfType<JobRecord>().Where(record => Regex.IsMatch(record.Job, "^[a-f0-9]{32}$")).ToArray();
+        .Select(id => Read(id!)).OfType<JobRecord>().Where(record => Regex.IsMatch(record.Job, "^[a-f0-9]{32}$")).ToArray(); }
 
     internal long UsedBytes() => TreeBytes(Root);
     internal long AvailableBytes()
     {
         var physical = freeSpace?.Invoke() ?? new DriveInfo(Root).AvailableFreeSpace;
-        return Math.Min(physical, Math.Max(0, config().StorageGiB * 1024L * 1024 * 1024 - UsedBytes()));
+        return Math.Min(physical, Math.Max(0, config().StorageGib * 1024L * 1024 * 1024 - UsedBytes()));
     }
 
-    private static long TreeBytes(string root)
+    private long TreeBytes(string root, bool retryAccess = true)
     {
         long total = 0;
+        try
+        {
         foreach (var entry in new DirectoryInfo(root).EnumerateFileSystemInfos())
         {
+            try
+            {
             if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
             if (entry is DirectoryInfo directory) total += TreeBytes(directory.FullName);
             else if (entry is FileInfo file) total += file.Length;
+            }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+        }
+        }
+        catch (DirectoryNotFoundException) { }
+        catch (UnauthorizedAccessException) when (retryAccess && !OperatingSystem.IsWindows() &&
+            root.StartsWith(Temporary + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        {
+            // A task may chmod its own directories. Restore traversal for accounting
+            // so it cannot break other users' commands or hide bytes from the quota.
+            File.SetUnixFileMode(root, File.GetUnixFileMode(root) | UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            return TreeBytes(root, retryAccess: false);
         }
         return total;
     }
 
     internal IReadOnlyList<string> Cleanup(long required = 0, string? exclude = null)
     {
-        var removed = new List<string>();
-        foreach (var record in Records().OrderBy(record => record.LastUsed))
+        lock (_gate)
         {
-            if (record.Job == exclude) continue;
-            if (Now - record.Created >= config().RetentionHours * 3600 || AvailableBytes() < required + config().ReserveMiB * 1024L * 1024)
+        var removed = new List<string>();
+        var records = Records().Where(record => record.Job != exclude && !_active.ContainsKey(record.Job)).OrderBy(record => record.LastUsed).ToArray();
+        // Expiry does not require a capacity scan per task. Reclaim expired jobs
+        // first, then measure the complete filesystem once before LRU eviction.
+        foreach (var record in records)
+        {
+            if (Expired(record))
             {
                 Remove(record.Job);
                 removed.Add(record.Job);
             }
         }
-        if (AvailableBytes() < required + config().ReserveMiB * 1024L * 1024) throw new IOException("沙盒空间不足；旧临时任务已清理，永久环境和文件已保留。请清理永久文件或增大容量。");
+        var threshold = required + config().ReserveMib * 1024L * 1024;
+        var available = AvailableBytes();
+        foreach (var record in records)
+        {
+            if (available >= threshold) break;
+            if (Expired(record)) continue;
+            Remove(record.Job);
+            removed.Add(record.Job);
+            available = AvailableBytes();
+        }
+        if (available < threshold) throw new IOException("沙盒空间不足；旧临时任务已清理，永久环境和文件已保留。请清理永久文件或增大容量。");
         return removed;
+        }
     }
 
     internal void Remove(string id)
     {
+        lock (_gate)
+        {
         if (!Regex.IsMatch(id, "^[a-f0-9]{32}$")) throw new ArgumentException("无效的任务编号。");
         var path = Path.Combine(Temporary, id);
         RejectLinks(Temporary);
         if (new DirectoryInfo(path).LinkTarget is not null) Directory.Delete(path);
         else if (Directory.Exists(path)) DeleteTree(path);
         File.Delete(Path.Combine(State, id + ".json"));
+        }
     }
 
     private static void DeleteTree(string root)
     {
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        else File.SetAttributes(root, File.GetAttributes(root) & ~FileAttributes.ReadOnly);
         foreach (var entry in new DirectoryInfo(root).EnumerateFileSystemInfos())
         {
             if (entry is DirectoryInfo directory && !entry.Attributes.HasFlag(FileAttributes.ReparsePoint)) DeleteTree(directory.FullName);
             else if (entry is DirectoryInfo) Directory.Delete(entry.FullName);
-            else File.Delete(entry.FullName);
+            else
+            {
+                if (OperatingSystem.IsWindows() && !entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                    File.SetAttributes(entry.FullName, entry.Attributes & ~FileAttributes.ReadOnly);
+                File.Delete(entry.FullName);
+            }
         }
         Directory.Delete(root);
     }
@@ -165,7 +228,7 @@ internal sealed class WorkspaceStore(string storage, string state, Func<Playgrou
             {
                 if (entry.Name.StartsWith('.') || entry.Attributes.HasFlag(FileAttributes.ReparsePoint) || files.Count >= 100) continue;
                 if (entry is DirectoryInfo child) Walk(child.FullName);
-                else if (entry is FileInfo file) files.Add(new(Path.GetRelativePath(workspace.Directory, file.FullName), file.Length));
+                else if (entry is FileInfo file) files.Add(new(Path.GetRelativePath(workspace.Directory, file.FullName).Replace(Path.DirectorySeparatorChar, '/'), file.Length));
             }
         }
         Walk(workspace.Directory);

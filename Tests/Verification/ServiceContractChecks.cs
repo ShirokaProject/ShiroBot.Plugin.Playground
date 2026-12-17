@@ -33,6 +33,12 @@ internal static class ServiceContractChecks
             var info = JsonNode.Parse(metadata)!;
             Check(info["protocol"]!.GetValue<string>() == "context-v1" && info["parameters"]!["type"]!.GetValue<string>() == "object", "Missing neutral service metadata.");
         }
+        var exec = JsonNode.Parse(registrations["playground.exec"].Metadata)!;
+        var properties = exec["parameters"]!["properties"]!;
+        Check(properties["operation"]!["enum"]!.AsArray().Select(n => n!.GetValue<string>()).SequenceEqual(new[] { "start", "status", "cancel", "list" }) &&
+            properties["wait_ms"]!["maximum"]!.GetValue<int>() == 10000 && properties["command_id"]!["type"]!.GetValue<string>() == "string" &&
+            JsonNode.Parse(registrations["playground.reset"].Metadata)!["description"]!.GetValue<string>().StartsWith("LAST RESORT"), "Command control schema or reset-last-resort guidance missing.");
+        Console.WriteLine("PASS: CommandServiceContract (existing exec/status exports gain start/status/cancel/list IDs and bounded wait; reset explicitly last resort)");
         var request = """{"arguments":{"command":"echo ok"},"context":{"platform":"qq","instance_id":"test","channel_type":"Group","channel_id":"g","sender_id":"alice","is_group":true,"proactive":false}}""";
         async Task<string> Call(string json) => JsonNode.Parse((await registrations["playground.exec"].Handler(System.Text.Encoding.UTF8.GetBytes(json), default)).Span)!["content"]!.GetValue<string>();
         Check((await Call(request)).Contains("context.task_id"), "Missing task identity reached execution.");

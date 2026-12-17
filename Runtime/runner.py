@@ -6,6 +6,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import codecs
+import selectors
+import time
 
 
 def execute(request):
@@ -36,6 +39,8 @@ def execute(request):
         command = [python, '-u', '-c', request['code']]
     else:
         raise ValueError('Unknown action')
+    if request.get('stream'):
+        return execute_stream(command, cwd, environment, request.get('timeout', 120), work)
     with tempfile.TemporaryFile(dir=work / '.tmp') as stdout, tempfile.TemporaryFile(dir=work / '.tmp') as stderr:
         process = subprocess.Popen(command, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
                                    stdout=stdout, stderr=stderr, start_new_session=True)
@@ -58,9 +63,65 @@ def execute(request):
                 'output_truncated': len(out) > 16000 or len(err) > 16000}
 
 
+def execute_stream(command, cwd, environment, timeout, work):
+    process = subprocess.Popen(command, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    buffers = {'stdout': '', 'stderr': ''}
+    decoders = {key: codecs.getincrementaldecoder('utf-8')(errors='replace') for key in buffers}
+    timed_out = truncated = False
+    deadline = time.monotonic() + timeout
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ, 'stdout')
+        selector.register(process.stderr, selectors.EVENT_READ, 'stderr')
+        try:
+            while selector.get_map() or process.poll() is None:
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                if process.poll() is not None:
+                    # Reap children holding inherited output pipes after the shell exits.
+                    try: os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError: pass
+                if not selector.get_map():
+                    try: process.wait(timeout=max(0, deadline - time.monotonic()))
+                    except subprocess.TimeoutExpired: timed_out = True
+                    break
+                for key, _ in selector.select(min(0.1, max(0, deadline - time.monotonic()))):
+                    chunk = os.read(key.fd, 4096)
+                    text = decoders[key.data].decode(chunk, final=not chunk)
+                    if text:
+                        print(json.dumps({'stream': key.data, 'text': text}), flush=True)
+                        buffers[key.data] += text
+                        if len(buffers[key.data]) > 16000:
+                            buffers[key.data] = buffers[key.data][-16000:]
+                            truncated = True
+                    if not chunk: selector.unregister(key.fileobj)
+        finally:
+            try: os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+            process.wait()
+            process.stdout.close()
+            process.stderr.close()
+    return {'exit_code': process.returncode, 'timed_out': timed_out,
+            'working_directory': str(cwd.relative_to(work)), **buffers, 'output_truncated': truncated}
+
+
 if __name__ == '__main__':
+    # Docker exec reuses the container. Keep only its original init/idle processes;
+    # also remove children that escaped the command's process group with setsid.
+    baseline = {int(path.name) for path in Path('/proc').iterdir() if path.name.isdigit()}
     try:
         print(json.dumps(execute(json.load(sys.stdin)), ensure_ascii=False))
     except Exception as error:
         print(json.dumps({'error': str(error)}))
         raise SystemExit(1)
+    finally:
+        for _ in range(3):
+            remaining = {int(path.name) for path in Path('/proc').iterdir() if path.name.isdigit()} - baseline
+            if not remaining:
+                break
+            for pid in remaining:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
