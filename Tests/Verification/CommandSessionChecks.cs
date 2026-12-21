@@ -226,7 +226,7 @@ internal static class CommandSessionChecks
     internal static async Task WorkspaceReuseAcrossMessagesAsync(string root)
     {
         var data = Path.Combine(root, "workspace-messages");
-        var config = new PlaygroundConfig { StoragePath = Path.Combine(data, "storage"), DiskImagePath = Path.Combine(data, "disk.sparsebundle") };
+        var config = new PlaygroundConfig { AllowEveryone = true, StoragePath = Path.Combine(data, "storage"), DiskImagePath = Path.Combine(data, "disk.sparsebundle") };
         var (engine, process) = Setup(data, config);
         var lifetime = DispatchProxy.Create<IPluginLifetime, ServiceProxy>();
         ((ServiceProxy)(object)lifetime).Call = (method, _) => method.Name == "get_Stopping" ? CancellationToken.None : throw new NotSupportedException(method.Name);

@@ -92,7 +92,7 @@ if __name__ == '__main__':
     if playground.exists():
         assert not list(playground.glob('*.dll*')), 'Playground already installed; inspect before redeploying'
     playground.mkdir(exist_ok=True)
-    settings = {'enabled': True, 'allow_everyone': True, 'cpu_cores': 2, 'memory_mib': 1536, 'storage_gib': 20,
+    settings = {'enabled': True, 'allow_everyone': False, 'cpu_cores': 2, 'memory_mib': 1536, 'storage_gib': 20,
         'storage_path': sandbox['storage'], 'disk_image_path': sandbox['disk_image'], 'state_path': sandbox['state'],
         'retention_hours': 24, 'timeout_seconds': 240}
     write(playground / 'config.toml', ('\n'.join(k + ' = ' + toml(v) for k, v in settings.items()) + '\n').encode())

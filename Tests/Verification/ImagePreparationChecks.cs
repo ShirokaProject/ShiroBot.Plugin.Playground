@@ -70,6 +70,10 @@ internal static class ImagePreparationChecks
             else if (args.FirstOrDefault() == "run")
             {
                 if (!args.Contains("--network") || !args.Contains("HTTPS_PROXY=http://playground-egress:3128")) throw new Exception("Task bypasses egress isolation.");
+                if (!args.Contains("PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple")) throw new Exception("Task ignored configured pip index.");
+                if (!args.Contains("--user") || args[Array.IndexOf(args.ToArray(), "--user") + 1] != "1000:1000") throw new Exception("Task ignored resolved non-root identity.");
+                if (!args.Any(arg => arg.StartsWith("type=bind,source=" + Path.Combine(storage, "temporary") + Path.DirectorySeparatorChar, StringComparison.Ordinal) && arg.EndsWith(",target=/workspace", StringComparison.Ordinal)) ||
+                    !args.Contains("type=bind,source=" + Path.Combine(storage, "permanent") + ",target=/permanent,readonly")) throw new Exception("Task mounts changed.");
             }
             else if (args.FirstOrDefault() == "exec" && input is not null)
             { Runs++; result = new(0, "{\"exit_code\":0,\"stdout\":\"42\\n\"}", ""); }

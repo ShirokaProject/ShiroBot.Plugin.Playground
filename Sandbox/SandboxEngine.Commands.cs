@@ -213,7 +213,7 @@ internal sealed partial class SandboxEngine
         return new() { ["cpu_cores"] = _cpuBudget, ["memory_mib"] = _memoryBudget, ["storage_gib"] = c.StorageGib,
             ["used_bytes"] = Store.UsedBytes(), ["available_bytes"] = Store.AvailableBytes(), ["retention_hours"] = c.RetentionHours,
             ["temporary_tasks"] = Store.Records().Count, ["environments"] = new JsonArray(Store.Environments().Select(e => (JsonNode?)JsonValue.Create(e)).ToArray()),
-            ["allow_everyone"] = c.AllowEveryone, ["sandbox_image"] = c.SandboxImage, ["image_ready"] = _imageReady,
+            ["container_user"] = Identity.DockerUser, ["allow_everyone"] = c.AllowEveryone, ["sandbox_image"] = c.SandboxImage, ["image_ready"] = _imageReady,
             ["image_update_error"] = ImageUpdateError,
             ["upstream_proxy_enabled"] = !string.IsNullOrWhiteSpace(c.UpstreamProxy), ["bare_commands_enabled"] = c.BareCommandsEnabled,
             ["container_idle_seconds"] = c.ContainerIdleSeconds, ["container_ready"] = _workers.Any(w => w.Engine._worker is not null),

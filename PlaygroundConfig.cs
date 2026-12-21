@@ -9,13 +9,15 @@ public sealed class PlaygroundConfig
     [ConfigField("启用 Shell 和 Python 沙盒工具。", Label = "启用", Group = "access", GroupLabel = "使用权限")]
     public bool Enabled { get; set; } = true;
     [ConfigField("允许普通用户通过插件服务调用沙盒；永久环境维护仅在管理员 Dashboard 提供。", Label = "所有人可用", Group = "access", GroupLabel = "使用权限")]
-    public bool AllowEveryone { get; set; } = true;
+    public bool AllowEveryone { get; set; }
     [ConfigField("开启后可用 #pl <Bash 命令> 直接执行沙盒命令；遵循所有人可用设置。管理员可用 #pl on/off 切换，status/reset 不受此开关影响。", Label = "允许 #pl 裸命令", Group = "access", GroupLabel = "使用权限")]
     public bool BareCommandsEnabled { get; set; }
     [ConfigField("留空自动定位，优先使用 OrbStack，其次使用 Docker；也可填写 Docker 可执行文件完整路径以手动指定。", Label = "Docker / OrbStack 路径", Group = "runtime", GroupLabel = "运行环境")]
     public string DockerPath { get; set; } = "";
     [ConfigField("默认使用 latest，插件加载或重载时后台拉取一次，之后每 24 小时检查更新。拉取失败时继续使用兼容的本地镜像；更新后下次执行重建容器。其他版本标签或 @sha256 摘要可固定镜像。修改后需重载。", Label = "沙盒镜像", Group = "runtime", GroupLabel = "运行环境")]
     public string SandboxImage { get; set; } = "ghcr.io/shirokaproject/playground-python:latest";
+    [ConfigField("pip 下载源；默认使用清华大学镜像，留空使用 PyPI 官方源。", Label = "pip 源", Group = "runtime", GroupLabel = "运行环境")]
+    public string PipIndexUrl { get; set; } = "https://pypi.tuna.tsinghua.edu.cn/simple";
     [ConfigField("默认留空：沙盒经隔离网关直接访问公网。填写 http://、https:// 或 socks5:// 代理后：沙盒经隔离网关、上游代理访问公网。宿主代理可用 host.docker.internal，127.0.0.1 指容器自身；仅网关接收上游凭据。", Label = "容器上游代理", Group = "runtime", GroupLabel = "运行环境")]
     public string UpstreamProxy { get; set; } = "";
     [ConfigField("连续使用时复用容器和联网网关；空闲超过此秒数后回收，文件仍按临时保留规则保存。0 表示每次执行后立即回收。", Label = "容器空闲回收秒", Min = 0, Max = 3600, Group = "runtime", GroupLabel = "运行环境")]
@@ -58,5 +60,8 @@ public sealed class PlaygroundConfig
             throw new ArgumentException("上游代理必须是有效的 http://、https:// 或 socks5:// 地址，不能带路径、查询参数或片段。");
         if (Uri.TryCreate(UpstreamProxy, UriKind.Absolute, out var upstream) && upstream.Host.Equals("host.docker.container", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("宿主代理地址应使用 host.docker.internal，不能使用 host.docker.container。");
+        if (!string.IsNullOrWhiteSpace(PipIndexUrl) &&
+            (PipIndexUrl.Any(char.IsControl) || !Uri.TryCreate(PipIndexUrl.Trim(), UriKind.Absolute, out var index) || index.Scheme is not ("http" or "https")))
+            throw new ArgumentException("pip 源必须是 http 或 https URL，或留空使用官方源。");
     }
 }

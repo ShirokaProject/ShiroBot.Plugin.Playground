@@ -99,6 +99,8 @@ internal static class RecoveryCommandChecks
         typeof(Plugin).GetField("_engine", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(plugin, engine);
         var message = new MessageEvent { Platform = "qq", InstanceId = "test", MessageId = "1", Channel = Channel.Group("g"), Sender = new("alice"), Segments = [] };
         Check(Plugin.TryBareCommand("#PL\nprintf 42 | cat", out var code) && code == "printf 42 | cat" && !Plugin.TryBareCommand("#playground", out _) && !Plugin.TryBareCommand("#please", out _), "Bare command prefix consumed other commands or changed the script.");
+        Check((await plugin.BareCommandAsync(message, "printf 42", default))!.Contains("没有使用权限") && process.Codes.Count == 0, "Default admin-only configuration allowed non-admin bare command.");
+        config.AllowEveryone = true;
         Check((await plugin.BareCommandAsync(message, "printf 42", default))!.Contains("已关闭") && process.Codes.Count == 0, "Disabled bare commands reached Docker.");
         Check((await plugin.BareCommandAsync(message, "on", default))!.Contains("仅管理员") && writes.Count == 0 && !config.BareCommandsEnabled, "Non-admin toggled bare execution.");
         var admin = message with { Sender = new("admin") };

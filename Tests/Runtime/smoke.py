@@ -12,6 +12,8 @@ image = sys.argv[1]
 protocol = subprocess.check_output(['docker', 'image', 'inspect', '--format',
     '{{ index .Config.Labels "io.shiroka.playground.protocol" }}', image], text=True).strip()
 assert protocol == '2', protocol
+privileged = sys.platform.startswith('linux') and os.geteuid() == 0
+user_uid, user_gid = (65532, 65532) if privileged else (os.getuid(), os.getgid())
 
 
 @contextmanager
@@ -49,11 +51,21 @@ with tempfile.TemporaryDirectory(prefix='playground-image-') as temporary, egres
     permanent.mkdir()
     (permanent / 'keep.txt').write_text('permanent')
     (work / 'input.csv').write_text('x,y\n1,2\n')
+    if privileged:
+        # Mirror Playground's host-root layout: only the task and imported input belong to the sandbox user.
+        os.chown(work, user_uid, user_gid)
+        os.chmod(work, 0o700)
+        os.chown(work / 'input.csv', user_uid, user_gid)
+        os.chmod(work / 'input.csv', 0o600)
+        os.chown(permanent, 0, user_gid)
+        os.chmod(permanent, 0o750)
+        os.chown(permanent / 'keep.txt', 0, user_gid)
+        os.chmod(permanent / 'keep.txt', 0o640)
 
     def call(request):
         command = ['docker', 'run', '--rm', '-i', '--cpus', '2', '--memory', '1536m', '--memory-swap', '1536m',
             '--pids-limit', '128', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--read-only', '--init',
-            '--user', str(os.getuid()) + ':' + str(os.getgid()), '--tmpfs', '/tmp:rw,nosuid,nodev,size=64m',
+            '--user', str(user_uid) + ':' + str(user_gid), '--tmpfs', '/tmp:rw,nosuid,nodev,size=64m',
             '--network', network, '--env', 'HTTP_PROXY=http://playground-egress:3128',
             '--env', 'HTTPS_PROXY=http://playground-egress:3128', '--env', 'http_proxy=http://playground-egress:3128',
             '--env', 'https_proxy=http://playground-egress:3128', '--env', 'NO_PROXY=', '--env', 'no_proxy=',

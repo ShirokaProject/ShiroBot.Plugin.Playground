@@ -17,6 +17,7 @@ try
     if (args.Contains("--cpu-precision")) { await CommandSessionChecks.CpuPrecisionAsync(local); return; }
     if (args.Contains("--workspace-reuse")) { WorkspaceRetentionChecks.Run(local); await CommandSessionChecks.WorkspaceReuseAcrossMessagesAsync(local); return; }
     await ServiceContractChecks.RunAsync();
+    await PermissionChecks.RunAsync(local);
     await ImagePreparationChecks.RunAsync(local);
     await RecoveryCommandChecks.RunAsync(local);
     await ResidentContainerChecks.RunAsync(local);
@@ -86,9 +87,11 @@ try
     {
         var status = await engine.StatusAsync(default);
         Check(status["storage_gib"]!.GetValue<int>() == 20 && status["cpu_cores"]!.GetValue<double>() == 2 && status["memory_mib"]!.GetValue<int>() == 1536, "Wrong sandbox resource budget.");
+        Check(status["container_user"]!.GetValue<string>() != "0:0", "Sandbox runs as root.");
         await Run("""
             from pathlib import Path
-            import errno
+            import errno, os
+            assert os.getuid() != 0 and os.geteuid() != 0
             assert Path('/sys/fs/cgroup/memory.max').read_text().strip() == str(1344*1024*1024)
             assert Path('/sys/fs/cgroup/memory.swap.max').read_text().strip() == '0'
             quota, period = map(int, Path('/sys/fs/cgroup/cpu.max').read_text().split())

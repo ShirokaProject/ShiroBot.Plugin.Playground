@@ -21,7 +21,7 @@ internal sealed partial class SandboxEngine
     {
         var c = _config();
         return new PlaygroundConfig { Enabled = c.Enabled, AllowEveryone = c.AllowEveryone, BareCommandsEnabled = c.BareCommandsEnabled,
-            DockerPath = c.DockerPath, SandboxImage = c.SandboxImage, UpstreamProxy = c.UpstreamProxy,
+            DockerPath = c.DockerPath, SandboxImage = c.SandboxImage, PipIndexUrl = c.PipIndexUrl, UpstreamProxy = c.UpstreamProxy,
             ContainerIdleSeconds = c.ContainerIdleSeconds, CpuCores = (double)DockerCpuLimit((decimal)_cpuBudget / slots - 0.25m), MemoryMib = _memoryBudget / slots - 192,
             MaxConcurrentCommands = 1, StorageGib = c.StorageGib, StoragePath = c.StoragePath, DiskImagePath = c.DiskImagePath,
             StatePath = c.StatePath, RetentionHours = c.RetentionHours, ReserveMib = c.ReserveMib,
@@ -74,7 +74,7 @@ internal sealed partial class SandboxEngine
             if (state.ExitCode == 0 && state.Output.Trim() == "false") return;
             throw new IOException("无法确认容器资源更新成功：" + result.Error[^Math.Min(1000, result.Error.Length)..]);
         }
-        _residentSettings = (_residentSettings.Proxy, c.CpuCores, c.MemoryMib);
+        _residentSettings = (_residentSettings.Proxy, _residentSettings.PipIndex, c.CpuCores, c.MemoryMib);
         }
         finally { _limitUpdates.Release(); }
     }

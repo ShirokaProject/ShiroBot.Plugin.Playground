@@ -7,7 +7,7 @@ internal sealed partial class SandboxEngine
     private string? _worker;
     private string? _workerTask;
     private string? _residentImage;
-    private (string Proxy, double Cpus, int Memory) _residentSettings;
+    private (string Proxy, string PipIndex, double Cpus, int Memory) _residentSettings;
     private DateTimeOffset _lastActivity;
     private bool _disposed;
     private bool _residentUnusable;
@@ -17,7 +17,7 @@ internal sealed partial class SandboxEngine
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_residentUnusable) await CloseResidentAsync().ConfigureAwait(false);
         var settings = _config();
-        if (_egress is not null && (_residentImage != RuntimeImage || _residentSettings != (settings.UpstreamProxy.Trim(), settings.CpuCores, settings.MemoryMib) ||
+        if (_egress is not null && (_residentImage != RuntimeImage || _residentSettings != (settings.UpstreamProxy.Trim(), settings.PipIndexUrl.Trim(), settings.CpuCores, settings.MemoryMib) ||
             _time.GetUtcNow() - _lastActivity >= TimeSpan.FromSeconds(settings.ContainerIdleSeconds)))
             await CloseResidentAsync().ConfigureAwait(false);
         if (_workerTask is not null && (_workerTask != task || !Directory.Exists(Path.Combine(Store.Temporary, task)) ||
@@ -41,17 +41,18 @@ internal sealed partial class SandboxEngine
         {
             _egress = await OpenEgressAsync("shirobot-playground-" + Guid.NewGuid().ToString("N"), ct).ConfigureAwait(false);
             var settings = _config();
-            _residentSettings = (settings.UpstreamProxy.Trim(), settings.CpuCores, settings.MemoryMib);
+            _residentSettings = (settings.UpstreamProxy.Trim(), settings.PipIndexUrl.Trim(), settings.CpuCores, settings.MemoryMib);
             _residentImage = RuntimeImage;
         }
         _worker = "shirobot-playground-" + Guid.NewGuid().ToString("N");
         _workerTask = workspace.Id;
-        var arguments = (await ContainerArgumentsAsync(_worker, workspace, ct).ConfigureAwait(false)).ToList();
-        arguments.Remove("-i");
+        var arguments = BaseContainerArguments(_worker, workspace.Id);
         arguments.Insert(1, "-d");
-        arguments.InsertRange(arguments.Count - 1, [.. EgressArguments(_egress.Network), "--mount",
-            DockerHost.BindMount(RuntimeScript("Playground.Runner.py", "runner"), "/sandbox_runner.py", readOnly: true), "--entrypoint", "/usr/local/bin/python"]);
-        arguments.AddRange(["-c", "import signal; signal.pause()"]);
+        arguments.AddRange([.. EgressArguments(_egress.Network),
+            "--mount", DockerHost.BindMount(workspace.Directory, "/workspace"),
+            "--mount", DockerHost.BindMount(Store.Permanent, "/permanent", readOnly: true),
+            "--mount", DockerHost.BindMount(RuntimeScript("Playground.Runner.py", "runner"), "/sandbox_runner.py", readOnly: true),
+            "--entrypoint", "/usr/local/bin/python", RuntimeImage, "-c", "import signal; signal.pause()"]);
         await DockerAsync(arguments, 20, ct).ConfigureAwait(false);
         await UpdateWorkerLimitsAsync(ct).ConfigureAwait(false);
         return _worker;
