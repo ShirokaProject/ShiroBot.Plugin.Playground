@@ -9,11 +9,23 @@ var local = Path.Combine(temporary, "playground-verification-" + Guid.NewGuid().
 Directory.CreateDirectory(local);
 try
 {
+    if (args.Contains("--recovery-live")) { await RecoveryLiveChecks.RunAsync(local, args); return; }
+    if (args.Contains("--resident-live")) { await ResidentLiveChecks.RunAsync(local, args); return; }
+    if (args.Contains("--latency-live")) { await LatencyLiveChecks.RunAsync(local, args); return; }
+    if (args.Contains("--commands-live")) { await CommandSessionLiveChecks.RunAsync(local, args); return; }
+    if (args.Contains("--storage-live")) { await StorageLiveChecks.RunAsync(local); return; }
+    if (args.Contains("--cpu-precision")) { await CommandSessionChecks.CpuPrecisionAsync(local); return; }
+    if (args.Contains("--workspace-reuse")) { WorkspaceRetentionChecks.Run(local); await CommandSessionChecks.WorkspaceReuseAcrossMessagesAsync(local); return; }
     await ServiceContractChecks.RunAsync();
     await PermissionChecks.RunAsync(local);
     await ImagePreparationChecks.RunAsync(local);
+    await RecoveryCommandChecks.RunAsync(local);
+    await ResidentContainerChecks.RunAsync(local);
+    await CommandSessionChecks.RunAsync(local);
+    CleanupPerformanceChecks.Run(local);
+    WorkspaceRetentionChecks.Run(local);
     // Use an injected clock/free-space source to exercise eviction without filling any real disk.
-    var settings = new PlaygroundConfig { ReserveMiB = 16 };
+    var settings = new PlaygroundConfig { ReserveMib = 16 };
     double now = 100000;
     long free = 1024L * 1024 * 1024;
     var store = new WorkspaceStore(Path.Combine(local, "storage"), Path.Combine(local, "state"), () => settings, () => now, () => free);
@@ -44,9 +56,22 @@ try
     store.Remove(second.Id);
     Check(File.ReadAllText(permanent) == "permanent", "Task deletion followed a symlink.");
     Console.WriteLine("PASS: EvictionAndPaths (full storage, active-task exclusion, traversal and symlink rejection)");
+    if (!OperatingSystem.IsWindows())
+    {
+        var locked = store.Open("restricted", new string('e', 32));
+        var hidden = Path.Combine(locked.Directory, "locked");
+        Directory.CreateDirectory(hidden);
+        File.WriteAllBytes(Path.Combine(hidden, "payload"), new byte[4096]);
+        File.SetUnixFileMode(hidden, UnixFileMode.None);
+        Check(store.UsedBytes() >= 4096, "Unreadable task hid bytes from the shared quota.");
+        var other = store.Open("other", new string('f', 32));
+        Check(Directory.Exists(other.Directory) && File.ReadAllText(permanent) == "permanent", "Restricted task blocked another user or changed permanent files.");
+        store.Remove(locked.Id);
+        Console.WriteLine("PASS: RestrictedTaskAccounting (chmod 000 cannot break other users or hide task bytes from quota)");
+    }
 
     if (!args.Contains("--live")) return;
-    var config = new PlaygroundConfig { StoragePath = args[1], DiskImagePath = args[2], StatePath = Path.Combine(local, "live-state") };
+    var config = new PlaygroundConfig { StoragePath = args[1], DiskImagePath = args[2], StatePath = Path.Combine(local, "live-state"), MaxConcurrentCommands = 1 };
     if (args.Length > 3) config.SandboxImage = args[3];
     var engine = new SandboxEngine(Path.Combine(local, "engine"), () => config);
     var turn = Guid.NewGuid().ToString("N");
@@ -67,10 +92,10 @@ try
             from pathlib import Path
             import errno, os
             assert os.getuid() != 0 and os.geteuid() != 0
-            assert Path('/sys/fs/cgroup/memory.max').read_text().strip() == str(1536*1024*1024)
+            assert Path('/sys/fs/cgroup/memory.max').read_text().strip() == str(1344*1024*1024)
             assert Path('/sys/fs/cgroup/memory.swap.max').read_text().strip() == '0'
             quota, period = map(int, Path('/sys/fs/cgroup/cpu.max').read_text().split())
-            assert quota / period == 2
+            assert quota / period == 1.75
             assert Path('/sys/fs/cgroup/pids.max').read_text().strip() == '128'
             for path in ['/permanent/files/cannot-write.txt', '/cannot-write.txt']:
                 try: Path(path).write_text('no')

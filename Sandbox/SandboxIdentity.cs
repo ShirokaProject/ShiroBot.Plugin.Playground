@@ -31,7 +31,9 @@ internal sealed record SandboxIdentity(int Uid, int Gid, bool ManageOwnership)
     {
         if (!ManageOwnership || !OperatingSystem.IsLinux()) return;
         WorkspaceStore.RejectLinks(path);
-        const int directory = 0x10000, noFollow = 0x20000, closeOnExec = 0x80000;
+        var (directory, noFollow) = RuntimeInformation.ProcessArchitecture is Architecture.Arm or Architecture.Arm64
+            ? (0x4000, 0x8000) : (0x10000, 0x20000);
+        const int closeOnExec = 0x80000;
         using var handle = new SafeFileHandle(Open(path, directory | noFollow | closeOnExec), ownsHandle: true);
         if (handle.IsInvalid) throw new IOException("无法打开沙盒目录。", new Win32Exception(Marshal.GetLastPInvokeError()));
         SetAccess(handle, writable, isDirectory: true);
@@ -80,11 +82,11 @@ internal sealed record SandboxIdentity(int Uid, int Gid, bool ManageOwnership)
     }
 
     [DllImport("libc", EntryPoint = "open", SetLastError = true)]
-    private static extern int Open(string path, int flags);
+    private static extern int Open([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
 
     [DllImport("libc", EntryPoint = "fchown", SetLastError = true)]
     private static extern int Chown(SafeFileHandle handle, int uid, int gid);
 
     [DllImport("libc", EntryPoint = "lchown", SetLastError = true)]
-    private static extern int Lchown(string path, int uid, int gid);
+    private static extern int Lchown([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int uid, int gid);
 }
