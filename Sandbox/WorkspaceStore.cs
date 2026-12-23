@@ -61,14 +61,14 @@ internal sealed class WorkspaceStore(string storage, string state, Func<Playgrou
         return full;
     }
 
-    internal Workspace Open(string owner, string turn, long required = 0)
+    internal Workspace Open(string owner, string turn, long required = 0, bool inUse = false)
     {
         lock (_gate)
         {
         var id = TaskId(owner, turn);
         Cleanup(required, exclude: id);
         var old = Read(id);
-        var replaced = old is not null && Expired(old);
+        var replaced = !inUse && old is not null && Expired(old);
         if (replaced) Remove(id);
         var directory = Path.Combine(Temporary, id);
         RejectLinks(directory);

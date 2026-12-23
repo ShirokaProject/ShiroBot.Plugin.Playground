@@ -16,7 +16,88 @@ internal sealed partial class SandboxEngine
     private static decimal DockerCpuLimit(decimal cores) => decimal.Floor(cores * 1_000_000_000m) / 1_000_000_000m;
     private static string DockerCpuArgument(double cores) => cores.ToString("0.#########", System.Globalization.CultureInfo.InvariantCulture);
 
-    private PlaygroundConfig WorkerSettings() => Allocation(_parallelCount);
+    private volatile int _workspaceCount = 1;
+    private PlaygroundConfig WorkerSettings() => Allocation(_workspaceCount);
+
+    // Command permits cap concurrency independently of the number of mounted workspaces.
+    private async Task<WorkerSlot> AssignWorkspaceAsync(string id, CancellationToken ct)
+    {
+        await _resourceUpdates.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var worker = _workers.FirstOrDefault(w => w.Task == id) ?? _workers.First(w => !w.Busy);
+            if (!worker.Busy)
+            {
+                worker.Task = id;
+                try { await BalanceAsync(worker, ct).ConfigureAwait(false); }
+                catch
+                {
+                    await RestoreBalanceAsync().ConfigureAwait(false);
+                    throw;
+                }
+            }
+            lock (_poolGate) worker.Commands++;
+            return worker;
+        }
+        finally { _resourceUpdates.Release(); }
+    }
+
+    private async Task ReleaseWorkspaceAsync(WorkerSlot worker)
+    {
+        await _resourceUpdates.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            lock (_poolGate) worker.Commands--;
+            if (!worker.Busy && _workers.Any(w => w.Busy))
+                await RestoreBalanceAsync().ConfigureAwait(false);
+        }
+        finally { _resourceUpdates.Release(); }
+    }
+
+    private async Task RestoreBalanceAsync()
+    {
+        try { await BalanceAsync(null, CancellationToken.None).ConfigureAwait(false); }
+        catch (Exception ex) { _resourceError = ex.Message; }
+    }
+
+    private async Task BalanceAsync(WorkerSlot? incoming, CancellationToken ct)
+    {
+        var active = _workers.Where(w => w.Busy || w == incoming).ToArray();
+        if (active.Length == 0) return;
+        // Drop idle leases before expanding the remaining containers.
+        foreach (var idle in _workers.Except(active))
+            if (idle.Engine._egress is not null) await idle.Engine.CloseResidentAsync().ConfigureAwait(false);
+        if (active.Length == _workspaceCount && _resourceError is null) return;
+        if (active.Length > _workspaceCount)
+        {
+            // A cgroup shrink below current usage can kill an unrelated running compiler.
+            var bytes = Allocation(active.Length).MemoryMib * 1024L * 1024;
+            foreach (var worker in active.Where(w => w.Busy))
+            {
+                var engine = worker.Engine;
+                await engine._slot.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    if (engine._executing == 0 || engine._worker is not { } name) continue;
+                    var probe = await engine.DockerAsync(["exec", name, "/bin/sh", "-c",
+                        "read used < /sys/fs/cgroup/memory.current && test \"$used\" -lt \"$1\"", "check", bytes.ToString()],
+                        5, ct, check: false).ConfigureAwait(false);
+                    if (probe.ExitCode != 0)
+                        throw new IOException("已有工作区内存占用过高或无法读取，请等待其命令结束后重试。");
+                }
+                finally { engine._slot.Release(); }
+            }
+        }
+        _workspaceCount = active.Length;
+        foreach (var worker in active)
+        {
+            var engine = worker.Engine;
+            await engine._slot.WaitAsync(ct).ConfigureAwait(false);
+            try { await engine.UpdateWorkerLimitsAsync(ct).ConfigureAwait(false); }
+            finally { engine._slot.Release(); }
+        }
+    }
+
     private PlaygroundConfig Allocation(int slots)
     {
         var c = _config();

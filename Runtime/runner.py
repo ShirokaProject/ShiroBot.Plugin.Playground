@@ -1,4 +1,5 @@
 """Container-only runner; the plugin supplies the request through stdin."""
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -106,22 +107,62 @@ def execute_stream(command, cwd, environment, timeout, work):
             'working_directory': str(cwd.relative_to(work)), **buffers, 'output_truncated': truncated}
 
 
+def cancel_runner(token):
+    # Match the exact runner argv, never a shell command mentioning the token.
+    expected = os.fsencode(__file__) + b'\0' + token.encode() + b'\0'
+    for path in Path('/proc').glob('[0-9]*/cmdline'):
+        try:
+            if path.read_bytes().partition(b'\0')[2] != expected:
+                continue
+            pid = int(path.parent.name)
+            os.kill(pid, signal.SIGUSR1)
+            for _ in range(100):
+                if not path.exists():
+                    break
+                time.sleep(0.02)
+            else:
+                raise RuntimeError('Runner did not stop')
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+
+
+def reap_children():
+    # Linux reparents detached grandchildren to this runner, even after setsid().
+    pid = os.getpid()
+    children = Path(f'/proc/self/task/{pid}/children')
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        while True:
+            try:
+                if os.waitpid(-1, os.WNOHANG)[0] == 0:
+                    break
+            except ChildProcessError:
+                return
+        for child in children.read_text().split():
+            try:
+                os.kill(int(child), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.005)
+    raise RuntimeError('Command descendants did not exit')
+
+
+def stop_runner(*_):
+    raise SystemExit(130)
+
+
 if __name__ == '__main__':
-    # Docker exec reuses the container. Keep only its original init/idle processes;
-    # also remove children that escaped the command's process group with setsid.
-    baseline = {int(path.name) for path in Path('/proc').iterdir() if path.name.isdigit()}
+    if sys.argv[1:2] == ['--cancel']:
+        cancel_runner(sys.argv[2])
+        sys.exit(0)
+    if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise RuntimeError('Cannot isolate command cleanup')
+    signal.signal(signal.SIGUSR1, stop_runner)
     try:
         print(json.dumps(execute(json.load(sys.stdin)), ensure_ascii=False))
     except Exception as error:
         print(json.dumps({'error': str(error)}))
         raise SystemExit(1)
     finally:
-        for _ in range(3):
-            remaining = {int(path.name) for path in Path('/proc').iterdir() if path.name.isdigit()} - baseline
-            if not remaining:
-                break
-            for pid in remaining:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+        signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+        reap_children()

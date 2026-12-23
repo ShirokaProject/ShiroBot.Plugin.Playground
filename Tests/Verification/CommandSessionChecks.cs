@@ -151,11 +151,14 @@ internal static class CommandSessionChecks
         var done = await engine.ReadCommandAsync("bob", Id(bob), 1000, default);
         Check(done.Result["state"]!.GetValue<string>() == "completed" && done.Result["stdout"]!.GetValue<string>() == "hold-b-done\n", "Other user's execution was damaged by reset.");
         var runs = docker.Calls.Where(a => a[0] == "run").ToArray();
-        Check(runs.Length == 2 && runs.All(a => a[Array.IndexOf(a, "--cpus") + 1] == "0.75" && a[Array.IndexOf(a, "--memory") + 1] == "576m") &&
+        Check(runs.Length == 2 && runs[0].Contains("1344m") && runs[0].Contains("1.75") &&
+            runs[1].Contains("576m") && runs[1].Contains("0.75") &&
+            docker.Calls.Any(a => a[0] == "update" && a.Contains("576m") && a.Last() == runs[0][Array.IndexOf(runs[0], "--name") + 1]) &&
+            docker.Calls.Last(a => a[0] == "update").Contains("1344m") &&
             runs.Select(a => a.Single(x => x.EndsWith(",target=/workspace"))).Distinct().Count() == 2,
             "Concurrent workers exceeded aggregate CPU/memory budget or shared mounts.");
         Check(docker.Calls.Where(a => a[0] == "create").All(a => a.Contains("192m") && a.Contains("0.25")), "Gateway retained its undersized resource budget.");
-        Console.WriteLine("PASS: ParallelCommandsAndScopedResetAsync (two owners concurrently, same-directory FIFO, queued cancellation isolated, active cleanup protection, reset independent of other user, distinct mounts, summed CPU/RAM budget)");
+        Console.WriteLine("PASS: ParallelCommandsAndScopedResetAsync (two owners concurrently, global concurrency cap, queued cancellation isolated, active cleanup protection, reset independent of other user, distinct mounts, summed CPU/RAM budget)");
     }
 
     private static async Task LiveResourceChangesAsync(string root)
@@ -171,7 +174,7 @@ internal static class CommandSessionChecks
         config.CpuCores = 4; config.MemoryMib = 2048;
         await engine.ApplyResourcesAsync(config, default);
         var update = docker.Calls.Last(a => a[0] == "update");
-        Check(update[Array.IndexOf(update, "--cpus") + 1] == "1.75" && update[Array.IndexOf(update, "--memory") + 1] == "832m" &&
+        Check(update[Array.IndexOf(update, "--cpus") + 1] == "3.75" && update[Array.IndexOf(update, "--memory") + 1] == "1856m" &&
             docker.Calls.Count(a => a[0] == "run") == creates && (await engine.ReadCommandAsync("alice", Id(active), 0, default)).Result["state"]!.GetValue<string>() == "running",
             "Hardware edits did not update the same running container or interrupted its command.");
         config.MaxConcurrentCommands = 3;
@@ -202,7 +205,20 @@ internal static class CommandSessionChecks
             System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.GetCultureInfo("fr-FR");
             var run = await Start(engine, "alice", new string('9', 32), "hold-precision");
             await docker.Signal("hold-precision").Task.WaitAsync(TimeSpan.FromSeconds(3));
-            var create = docker.Calls.Single(args => args[0] == "run");
+            var turn = new string('9', 32);
+            var sibling = await Start(engine, "alice", turn, "hold-sibling");
+            await docker.Signal("hold-sibling").Task.WaitAsync(TimeSpan.FromSeconds(3));
+            var execs = docker.Calls.Where(a => a[0] == "exec" && a.Contains("-i")).ToArray();
+            Check(execs.Length == 2 && execs[0][2] == execs[1][2] && docker.Calls.Single(a => a[0] == "run").Contains("1808m") &&
+                (await engine.StatusAsync(default))["running_commands"]!.GetValue<int>() == 2, "Concurrent commands did not share one workspace budget.");
+            await engine.ReadCommandAsync("alice", Id(sibling), 1000, default, cancel: true);
+            Check(!docker.Calls.Any(a => a[0] == "rm") && docker.Calls.Any(a => a.Contains("--cancel")) &&
+                (await engine.ReadCommandAsync("alice", Id(run), 0, default)).Result["stdout"]!.GetValue<string>() == "hold-precision-live\n",
+                "Cancellation removed a shared container or mixed output.");
+            await Start(engine, "bob", turn, "hold-bob");
+            await Start(engine, "carol", turn, "hold-carol");
+            await Task.WhenAll(docker.Signal("hold-bob").Task, docker.Signal("hold-carol").Task).WaitAsync(TimeSpan.FromSeconds(3));
+            var create = docker.Calls.Last(args => args[0] == "run");
             var cpu = create[Array.IndexOf(create, "--cpus") + 1];
             Check(cpu == "1.083333333",
                 "Four cores split across three workers produced an unexpected CPU argument: " + cpu);
@@ -214,7 +230,7 @@ internal static class CommandSessionChecks
             await engine.ApplyResourcesAsync(config, default);
             var update = docker.Calls.Last(args => args[0] == "update");
             Check(update[Array.IndexOf(update, "--cpus") + 1] == "1.416666666" &&
-                docker.Calls.Count(args => args[0] == "run") == 1 &&
+                docker.Calls.Count(args => args[0] == "run") == 3 &&
                 (await engine.ReadCommandAsync("alice", Id(run), 0, default)).Result["state"]!.GetValue<string>() == "running",
                 "Fractional CPU hot update was invalid or replaced/interrupted the running container.");
             await engine.ReadCommandAsync("alice", Id(run), 1000, default, cancel: true);

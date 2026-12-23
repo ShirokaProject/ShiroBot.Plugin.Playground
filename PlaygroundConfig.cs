@@ -22,11 +22,11 @@ public sealed class PlaygroundConfig
     public string UpstreamProxy { get; set; } = "";
     [ConfigField("连续使用时复用容器和联网网关；空闲超过此秒数后回收，文件仍按临时保留规则保存。0 表示每次执行后立即回收。", Label = "容器空闲回收秒", Min = 0, Max = 3600, Group = "runtime", GroupLabel = "运行环境")]
     public int ContainerIdleSeconds { get; set; } = 300;
-    [ConfigField("所有执行容器和联网网关共用此 CPU 预算。保存后直接更新正在运行的容器；每个执行位预留 0.25 核给网关。", Label = "CPU 核数", Min = 0.5, Max = 32, Group = "resources", GroupLabel = "资源限制")]
+    [ConfigField("所有执行容器和联网网关共用此 CPU 预算。保存后直接更新正在运行的容器；每个活跃工作区预留 0.25 核给网关。", Label = "CPU 核数", Min = 0.5, Max = 32, Group = "resources", GroupLabel = "资源限制")]
     public double CpuCores { get; set; } = 2;
     [ConfigField("所有执行容器与网关的总内存上限，禁用额外交换空间。保存后直接更新运行中容器；每个网关预留 192 MiB。", Label = "内存 MiB", Min = 320, Max = 65536, Group = "resources", GroupLabel = "资源限制")]
     [JsonPropertyName("memory_mib")] public int MemoryMib { get; set; } = 1536;
-    [ConfigField("不同任务可并行执行；同一任务目录内按顺序运行以避免文件竞态。预算平均分配；保存后在当前命令结束、执行位空闲时自动调整，无需重载。", Label = "并行执行位", Min = 1, Max = 8, Group = "resources", GroupLabel = "资源限制")]
+    [ConfigField("同一工作区的并发命令共享容器，请避免同时写入同一文件。CPU 和内存按活跃工作区均分。保存后在当前命令结束、执行位空闲时自动调整，无需重载。", Label = "并行执行位", Min = 1, Max = 8, Group = "resources", GroupLabel = "资源限制")]
     public int MaxConcurrentCommands { get; set; } = 2;
     [ConfigField("存储配额保存后立即生效；使用磁盘映像时，物理扩容等待命令结束后应用。缩小配额不删除永久数据。", Label = "存储 GiB", Min = 1, Max = 1024, Group = "resources", GroupLabel = "资源限制")]
     [JsonPropertyName("storage_gib")] public int StorageGib { get; set; } = 20;

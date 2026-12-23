@@ -12,7 +12,7 @@ using ShiroBot.SDK.Plugin;
 
 namespace ShiroBot.Plugin.Playground;
 
-[BotPlugin("ShiroBot.Plugin.Playground", Name = "Playground", Version = "0.3.5", Author = "greepar", GithubRepo = "ShirokaProject/ShiroBot.Plugin.Playground",
+[BotPlugin("ShiroBot.Plugin.Playground", Name = "Playground", Version = "0.3.6", Author = "greepar", GithubRepo = "ShirokaProject/ShiroBot.Plugin.Playground",
     Description = "Linux 沙盒：Shell、Python、文件和媒体处理，支持永久环境与临时任务回收。")]
 public sealed partial class Plugin : PluginBase<PlaygroundConfig>, IPluginActionProvider
 {

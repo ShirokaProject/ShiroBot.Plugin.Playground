@@ -28,6 +28,7 @@ internal sealed partial class SandboxEngine : IAsyncDisposable
     private SandboxIdentity? _identity;
     private SandboxIdentity Identity => _parent?._identity ?? _identity ?? throw new IOException("沙盒身份尚未初始化。");
     private bool _storageReady;
+    private int _executing;
     private bool _runtimePrepared;
     private bool _imageReady;
     private string? _executionImage;
@@ -66,7 +67,7 @@ internal sealed partial class SandboxEngine : IAsyncDisposable
     private async Task<ProcessResult> DockerAsync(IReadOnlyList<string> arguments, int timeout, CancellationToken ct, string? input = null, bool check = true)
     {
         if (_docker.Host is { } host) arguments = ["--host", host, .. arguments];
-        var result = input is not null && _progress is not null && _process is IStreamingProcessRunner streaming
+        var result = input is not null && _progress.Value is not null && _process is IStreamingProcessRunner streaming
             ? await streaming.RunStreamingAsync(_docker.Executable, arguments, input, timeout, ct, StreamProgress).ConfigureAwait(false)
             : await _process.RunAsync(_docker.Executable, arguments, input, timeout, ct).ConfigureAwait(false);
         if (check && result.ExitCode != 0) throw new IOException("Docker 执行失败：" + result.Error[^Math.Min(result.Error.Length, 1500)..]);
@@ -205,7 +206,10 @@ internal sealed partial class SandboxEngine : IAsyncDisposable
         {
             ct.ThrowIfCancellationRequested();
             await PrepareAsync(ct).ConfigureAwait(false);
-            await BeforeWorkspaceAsync(WorkspaceStore.TaskId(owner, turn), ct).ConfigureAwait(false);
+            if (_executing == 0)
+                await BeforeWorkspaceAsync(WorkspaceStore.TaskId(owner, turn), ct).ConfigureAwait(false);
+            else if (_residentUnusable || _workerTask != WorkspaceStore.TaskId(owner, turn))
+                throw new IOException("执行容器正在回收，请稍后重试。");
             long required = action == "install" ? 64L * 1024 * 1024 : 0;
             foreach (var input in inputs)
             {
@@ -213,7 +217,7 @@ internal sealed partial class SandboxEngine : IAsyncDisposable
                 if (!Path.IsPathFullyQualified(input.Path) || !source.Exists || source.Length > _config().MaxFileMib * 1024L * 1024) throw new ArgumentException("输入文件不存在或超过传输限制。");
                 required += source.Length;
             }
-            var work = Store.Open(owner, turn, required);
+            var work = Store.Open(owner, turn, required, inUse: _executing > 0);
             if (work.Replaced && _workerTask == work.Id)
             {
                 _residentUnusable = true;
@@ -238,7 +242,7 @@ internal sealed partial class SandboxEngine : IAsyncDisposable
                     await CopyBoundedAsync(input.Path, destination, ct, import: true).ConfigureAwait(false);
                     imported.Add(new JsonObject { ["name"] = input.Name, ["path"] = filename });
                 }
-                var request = new JsonObject { ["action"] = action, ["python"] = Python(environment), ["timeout"] = Math.Clamp(timeoutSeconds, 1, _config().TimeoutSeconds), ["stream"] = _progress is not null };
+                var request = new JsonObject { ["action"] = action, ["python"] = Python(environment), ["timeout"] = Math.Clamp(timeoutSeconds, 1, _config().TimeoutSeconds), ["stream"] = _progress.Value is not null };
                 if (action is "run" or "exec") request["code"] = code;
                 else request["packages"] = new JsonArray(packages.Select(package => (JsonNode?)JsonValue.Create(package)).ToArray());
                 if (action == "exec")
@@ -249,20 +253,41 @@ internal sealed partial class SandboxEngine : IAsyncDisposable
                     request["working_directory"] = relative;
                 }
                 JsonObject content;
+                var token = Guid.NewGuid().ToString("N");
                 try
                 {
-                    var name = await ResidentContainerAsync(work, ct).ConfigureAwait(false);
-                    var result = await DockerAsync(["exec", "-i", name, "/usr/local/bin/python", "/sandbox_runner.py"],
-                        request["timeout"]!.GetValue<int>() + 30, ct, request.ToJsonString()).ConfigureAwait(false);
+                    var name = _executing == 0 ? await ResidentContainerAsync(work, ct).ConfigureAwait(false) : _worker!;
+                    // Serialize mount changes and file transfers, but let independent execs overlap.
+                    _executing++;
+                    _slot.Release();
+                    ProcessResult result;
+                    try
+                    {
+                        result = await DockerAsync(["exec", "-i", name, "/usr/local/bin/python", "/sandbox_runner.py", token],
+                            request["timeout"]!.GetValue<int>() + 30, ct, request.ToJsonString()).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        await _slot.WaitAsync().ConfigureAwait(false);
+                        _executing--;
+                    }
                     content = JsonNode.Parse(result.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? "") as JsonObject ?? throw new IOException("沙盒返回了无效的执行结果。");
-                    if (content["timed_out"]?.GetValue<bool>() == true || _config().ContainerIdleSeconds == 0)
+                    if (_executing == 0 && (_residentUnusable || _config().ContainerIdleSeconds == 0))
                         await CloseResidentAsync().ConfigureAwait(false);
                     else _lastActivity = _time.GetUtcNow();
                 }
                 catch
                 {
-                    _residentUnusable = true;
-                    await CloseResidentAsync().ConfigureAwait(false);
+                    if (_executing == 0) await CloseResidentAsync().ConfigureAwait(false);
+                    else
+                    {
+                        try
+                        {
+                            await DockerAsync(["exec", _worker!, "/usr/local/bin/python", "/sandbox_runner.py", "--cancel", token],
+                                8, CancellationToken.None).ConfigureAwait(false);
+                        }
+                        catch { _residentUnusable = true; throw; }
+                    }
                     throw;
                 }
                 content["files"] = JsonSerializer.SerializeToNode(Store.Files(work), new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower });

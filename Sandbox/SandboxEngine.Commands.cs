@@ -11,21 +11,22 @@ internal sealed partial class SandboxEngine
     private readonly SemaphoreSlim _dispatchGate = new(1);
     private readonly SemaphoreSlim _disposeGate = new(1);
     private bool _poolCleaned;
-    private readonly Dictionary<string, SemaphoreSlim> _taskGates = [];
+    private readonly Dictionary<string, TaskCompletionSource> _draining = [];
     private readonly Dictionary<string, HashSet<CancellationTokenSource>> _pending = [];
     private readonly HashSet<string> _poolResetting = [];
     private readonly Dictionary<string, CommandJob> _jobs = [];
     private readonly CancellationTokenSource _shutdown = new();
     private WorkerSlot[] _workers = [];
     private SemaphoreSlim _available = null!;
-    private Action<string, string>? _progress;
+    private readonly AsyncLocal<Action<string, string>?> _progress = new();
     private int _recoveries;
     private TaskCompletionSource _recoveryIdle = CompletedSource();
 
     private sealed class WorkerSlot(SandboxEngine engine)
     {
         internal SandboxEngine Engine { get; } = engine;
-        internal bool Busy;
+        internal int Commands;
+        internal bool Busy => Commands > 0;
         internal string? Task;
     }
 
@@ -55,18 +56,16 @@ internal sealed partial class SandboxEngine
         var id = WorkspaceStore.TaskId(owner, turn);
         using var storageUse = await UseStorageAsync(caller).ConfigureAwait(false);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(caller, _shutdown.Token);
-        SemaphoreSlim taskGate;
         lock (_poolGate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_poolResetting.Contains(id)) throw new IOException("当前任务正在重置，请稍后重试。");
-            if (!_taskGates.TryGetValue(id, out taskGate!)) _taskGates[id] = taskGate = new(1);
             if (!_pending.TryGetValue(id, out var operations)) _pending[id] = operations = [];
             operations.Add(stop);
         }
         Store.Pin(id);
         WorkerSlot? worker = null;
-        var taskEntered = false;
+        var acquired = false;
         try
         {
             await EnsurePoolPreparedAsync(stop.Token).ConfigureAwait(false);
@@ -77,7 +76,6 @@ internal sealed partial class SandboxEngine
                 wait.CancelAfter(_queueTimeout);
                 try
                 {
-                    await taskGate.WaitAsync(wait.Token).ConfigureAwait(false); taskEntered = true;
                     await AcquireWorkerAsync(wait.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!stop.IsCancellationRequested)
@@ -85,15 +83,11 @@ internal sealed partial class SandboxEngine
             }
             else
             {
-                await taskGate.WaitAsync(stop.Token).ConfigureAwait(false); taskEntered = true;
                 await AcquireWorkerAsync(stop.Token).ConfigureAwait(false);
             }
-            lock (_poolGate)
-            {
-                worker = _workers.FirstOrDefault(w => !w.Busy && w.Task == id) ?? _workers.First(w => !w.Busy);
-                worker.Busy = true; worker.Task = id;
-                worker.Engine._progress = job is null ? null : job.Append;
-            }
+            acquired = true;
+            worker = await AssignWorkspaceAsync(id, stop.Token).ConfigureAwait(false);
+            worker.Engine._progress.Value = job is null ? null : job.Append;
             job?.SetRunning();
             worker.Engine._executionImage = await ExecutionImageAsync(stop.Token).ConfigureAwait(false);
             worker.Engine._imageReady = true;
@@ -104,16 +98,12 @@ internal sealed partial class SandboxEngine
         { throw new IOException("当前任务已被 reset 中止。"); }
         finally
         {
-            if (worker is not null)
-            {
-                lock (_poolGate) { worker.Engine._progress = null; worker.Busy = false; }
-                _available.Release();
-            }
-            if (taskEntered) taskGate.Release();
+            if (worker is not null) await ReleaseWorkspaceAsync(worker).ConfigureAwait(false);
+            if (acquired) _available.Release();
             lock (_poolGate)
             {
                 _pending[id].Remove(stop);
-                if (_pending[id].Count == 0) { _pending.Remove(id); if (!_poolResetting.Contains(id)) _taskGates.Remove(id); }
+                if (_pending[id].Count == 0) { _pending.Remove(id); if (_draining.TryGetValue(id, out var drain)) drain.TrySetResult(); }
             }
             Store.Unpin(id);
             if (_requestedParallelism != _parallelCount || _pendingDiskGiB > 0) _ = ResizeWhenIdleAsync();
@@ -209,7 +199,7 @@ internal sealed partial class SandboxEngine
         await StorageAsync(ct).ConfigureAwait(false);
         var c = _config();
         int busy, queued;
-        lock (_poolGate) { busy = _workers.Count(w => w.Busy); queued = _jobs.Values.Count(j => j.State == "queued"); }
+        lock (_poolGate) { busy = _workers.Sum(w => w.Commands); queued = _jobs.Values.Count(j => j.State == "queued"); }
         return new() { ["cpu_cores"] = _cpuBudget, ["memory_mib"] = _memoryBudget, ["storage_gib"] = c.StorageGib,
             ["used_bytes"] = Store.UsedBytes(), ["available_bytes"] = Store.AvailableBytes(), ["retention_hours"] = c.RetentionHours,
             ["temporary_tasks"] = Store.Records().Count, ["environments"] = new JsonArray(Store.Environments().Select(e => (JsonNode?)JsonValue.Create(e)).ToArray()),
@@ -231,7 +221,7 @@ internal sealed partial class SandboxEngine
         using var storageUse = await UseStorageAsync(ct).ConfigureAwait(false);
         var id = WorkspaceStore.TaskId(owner, turn);
         Task[] cancellations;
-        SemaphoreSlim taskGate;
+        Task drain;
         lock (_poolGate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -239,41 +229,34 @@ internal sealed partial class SandboxEngine
             if (_recoveries++ == 0) _recoveryIdle = new(TaskCreationOptions.RunContinuationsAsynchronously);
             cancellations = _pending.TryGetValue(id, out var ops) ? ops.Select(s => s.CancelAsync()).ToArray() : [];
             foreach (var job in _jobs.Values.Where(j => j.Owner == owner && j.Turn == turn && !j.Completion.IsCompleted)) _ = job.CancelAsync();
-            if (!_taskGates.TryGetValue(id, out taskGate!)) _taskGates[id] = taskGate = new(1);
+            drain = ops is null ? Task.CompletedTask : (_draining[id] = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
         }
-        WorkerSlot? own = null;
         using var recoveryStop = CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdown.Token);
         recoveryStop.CancelAfter(TimeSpan.FromSeconds(60));
         ct = recoveryStop.Token;
         try
         {
             await Task.WhenAll(cancellations).ConfigureAwait(false);
-            if (!await taskGate.WaitAsync(TimeSpan.FromSeconds(45), ct).ConfigureAwait(false))
-                throw new IOException("当前任务取消未完成，请检查 Docker；其他任务未重置。");
+            await drain.WaitAsync(TimeSpan.FromSeconds(45), ct).ConfigureAwait(false);
+            await _resourceUpdates.WaitAsync(ct).ConfigureAwait(false);
             try
             {
                 await StorageAsync(ct).ConfigureAwait(false);
-                lock (_poolGate)
-                {
-                    own = _workers.FirstOrDefault(w => !w.Busy && w.Task == id);
-                    if (own is not null) { if (_available.Wait(0)) own.Busy = true; else own = null; }
-                }
+                var own = _workers.FirstOrDefault(w => !w.Busy && w.Task == id);
                 // A dedicated recovery controller never waits for another user's execution slot.
                 var recovery = own?.Engine ?? new SandboxEngine(Path.Combine(_data, "recovery"), _config, _process, _queueTimeout, _time, this);
                 await recovery.ResetAsync(owner, turn, ct).ConfigureAwait(false);
             }
-            finally { taskGate.Release(); }
+            finally { _resourceUpdates.Release(); }
         }
         finally
         {
             lock (_poolGate)
             {
-                if (own is not null) own.Busy = false;
                 _poolResetting.Remove(id);
-                if (!_pending.ContainsKey(id)) _taskGates.Remove(id);
+                _draining.Remove(id);
                 if (--_recoveries == 0) _recoveryIdle.TrySetResult();
             }
-            if (own is not null) _available.Release();
         }
     }
 
@@ -282,13 +265,17 @@ internal sealed partial class SandboxEngine
         using var storageUse = await UseStorageAsync(ct).ConfigureAwait(false);
         await StorageAsync(ct).ConfigureAwait(false);
         var removed = 0;
-        // Reserve only idle slots; busy commands and status/cancel remain independent.
-        foreach (var worker in _workers)
+        if (!await _resourceUpdates.WaitAsync(0, ct).ConfigureAwait(false)) return 0;
+        try
         {
-            lock (_poolGate) { if (!_workers.Contains(worker) || worker.Busy || !_available.Wait(0)) continue; worker.Busy = true; }
-            try { removed += await worker.Engine.CleanupAsync(ct).ConfigureAwait(false); }
-            finally { lock (_poolGate) worker.Busy = false; _available.Release(); }
+            foreach (var worker in _workers)
+            {
+                if (worker.Busy || !_available.Wait(0)) continue;
+                try { removed += await worker.Engine.CleanupAsync(ct).ConfigureAwait(false); }
+                finally { _available.Release(); }
+            }
         }
+        finally { _resourceUpdates.Release(); }
         await ResizeWhenIdleAsync().ConfigureAwait(false);
         return removed;
     }
@@ -303,7 +290,9 @@ internal sealed partial class SandboxEngine
             for (; reserved < _workers.Length; reserved++) await _available.WaitAsync(ct).ConfigureAwait(false);
             await EnsurePoolPreparedAsync(ct).ConfigureAwait(false);
             var image = await ExecutionImageAsync(ct).ConfigureAwait(false);
-            foreach (var worker in _workers) await worker.Engine.CloseResidentAsync().ConfigureAwait(false);
+            await _resourceUpdates.WaitAsync(ct).ConfigureAwait(false);
+            try { foreach (var worker in _workers) await worker.Engine.CloseResidentAsync().ConfigureAwait(false); }
+            finally { _resourceUpdates.Release(); }
             await using var maintenance = new SandboxEngine(Path.Combine(_data, "maintenance"), () => Allocation(1), _process, _queueTimeout, _time, this);
             maintenance._executionImage = image;
             maintenance._imageReady = true;
@@ -347,7 +336,7 @@ internal sealed partial class SandboxEngine
         {
             var value = JsonNode.Parse(line);
             if (value?["stream"]?.GetValue<string>() is "stdout" or "stderr" && value["text"]?.GetValue<string>() is { } text)
-                _progress?.Invoke(value["stream"]!.GetValue<string>(), text);
+                _progress.Value?.Invoke(value["stream"]!.GetValue<string>(), text);
         }
         catch (System.Text.Json.JsonException) { }
     }
